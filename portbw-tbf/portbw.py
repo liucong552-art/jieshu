@@ -26,6 +26,9 @@ STATE = Path(os.environ.get('PORTBW_STATE_DIR', '/var/lib/portbw-tbf')) / 'polic
 RUN = Path(os.environ.get('PORTBW_RUN_DIR', '/run/portbw-tbf'))
 # Leave room for bursts before the physical interface's fq pacer.
 LATENCY = 160000
+QUEUE_SETTLE_SECONDS = 4
+QUEUE_SETTLE_MAX_SECONDS = 9
+MAX_TRANSITION_LATENCY = 400000
 BOOT = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
 
@@ -118,6 +121,10 @@ def bucket(rate):
     return max(2048, min(96 * 1024, rate // 8), (rate + 7999) // 8000)
 
 
+def queue_capacity(rate):
+    return bucket(rate) + (rate // 8) * LATENCY // 1_000_000
+
+
 def links():
     return {row['ifname']: row for row in query('ip', '-d', '-j', 'link', 'show')}
 
@@ -130,7 +137,7 @@ def roots(rows):
     return {row['dev']: row for row in rows if row.get('root')}
 
 
-def matches_shape(root, rate):
+def matches_shape(root, rate, latency=LATENCY):
     if root.get('kind') != 'tbf' or root.get('handle') != '1:':
         return False
     opts = root.get('options', {})
@@ -138,15 +145,28 @@ def matches_shape(root, rate):
     # tc reconstructs the burst size from scheduler ticks and rounds it down.
     return (opts.get('rate') == rate // 8
             and abs(opts.get('burst', -1) - burst) <= max(8, burst // 1000)
-            and abs(opts.get('lat', -1) - LATENCY) <= 100)
+            and abs(opts.get('lat', -1) - latency) <= 100)
 
 
 def overlaps_earlier_filter(row, port, direction):
-    keys = row['options'].get('keys', {}) if row.get('kind') == 'flower' else {}
+    options = row['options']
+    actions = options.get('actions', [])
+    if row.get('kind') in ('flower', 'matchall') and not options.get('in_hw') and len(actions) == 1:
+        action = actions[0]
+        if (action.get('kind') == 'gact' and action.get('control_action') == {'type': 'continue'}
+                and action.get('prob', {}).get('random_type') in (None, 'none')):
+            return False
+    keys = options.get('keys', {}) if row.get('kind') == 'flower' else {}
     field = FIELD[direction]
     match_port = keys.get(field)
-    if isinstance(match_port, int) and field + '_mask' not in keys and match_port != int(port):
-        return False
+    if field + '_mask' not in keys:
+        if isinstance(match_port, int) and match_port != int(port):
+            return False
+        if isinstance(match_port, dict):
+            first, last = match_port.get('start'), match_port.get('end')
+            if (isinstance(first, int) and isinstance(last, int) and 0 <= first <= last <= 65535
+                    and not first <= int(port) <= last):
+                return False
     return any(row['pref'] <= pref and row.get('protocol') in (family, 'all')
                and keys.get('ip_proto') in (None, proto) for pref, family, proto in MATCHES)
 
@@ -216,7 +236,7 @@ class Kernel:
         if rate and bucket(rate) < mtu + 64:
             raise ShapeError(f'{mbps(rate)} Mbps 的队列无法容纳 {self.iface} 的 MTU {mtu}')
 
-    def configure(self, port, direction, rate):
+    def configure(self, port, direction, rate, latency=LATENCY):
         name = ifb_name(port, direction)
         device = self.device(port, direction)
         existing = self.rules(port, direction, installing=bool(rate))
@@ -244,12 +264,12 @@ class Kernel:
         if not device or 'UP' not in device.get('flags', []) or device.get('mtu') != mtu:
             command('ip', 'link', 'set', 'dev', name, 'mtu', str(mtu), 'up')
         root = self.roots.get(name, {})
-        if not matches_shape(root, rate):
+        if not matches_shape(root, rate, latency):
             operation = 'change' if root.get('kind') == 'tbf' and root.get('handle') == '1:' else 'replace'
             command('tc', 'qdisc', operation, 'dev', name, 'root', 'handle', '1:', 'tbf',
-                    'rate', f'{rate}bit', 'burst', str(bucket(rate)), 'latency', f'{LATENCY}us')
+                    'rate', f'{rate}bit', 'burst', str(bucket(rate)), 'latency', f'{latency}us')
             rows = query('tc', '-j', 'qdisc', 'show', 'dev', name, 'root')
-            if not any(matches_shape(row, rate) for row in rows if row.get('root')):
+            if not any(matches_shape(row, rate, latency) for row in rows if row.get('root')):
                 raise ShapeError(f'{name} 的内核队列无法应用 {mbps(rate)} Mbps 和预期缓冲参数')
         for pref, family, proto in MATCHES:
             if not existing.get(pref, False):
@@ -259,7 +279,7 @@ class Kernel:
                         FIELD[direction], port, 'action', 'mirred', 'egress', 'redirect', 'dev', name,
                         'cookie', filter_cookie(port, direction, pref))
 
-    def healthy(self, port, direction, rate):
+    def healthy(self, port, direction, rate, latency=LATENCY):
         device = self.device(port, direction)
         rules = self.rules(port, direction, installing=bool(rate))
         if not rate:
@@ -267,7 +287,7 @@ class Kernel:
         return (bool(device) and 'UP' in device.get('flags', [])
                 and device.get('mtu') == self.links[self.iface]['mtu'] and len(rules) == len(MATCHES)
                 and all(rules.values())
-                and matches_shape(self.roots.get(ifb_name(port, direction), {}), rate))
+                and matches_shape(self.roots.get(ifb_name(port, direction), {}), rate, latency))
 
 
 class Load:
@@ -342,6 +362,17 @@ def target(policy, direction, state):
             else policy['base'][direction])
 
 
+def shaping_latency(policy, direction, state):
+    if mode(policy, state) != 'hold' or 'queue_settle_until' not in state:
+        return LATENCY
+    rate = policy['auto']['limit'][direction]
+    previous_capacity = queue_capacity(policy['base'][direction])
+    if previous_capacity <= queue_capacity(rate):
+        return LATENCY
+    latency = (previous_capacity - bucket(rate)) * 1_000_000 // (rate // 8)
+    return min(latency, MAX_TRANSITION_LATENCY)
+
+
 def runtime():
     r = read(RUN / 'status.json', {})
     return r.get('ports', {}) if r.get('boot') == BOOT else {}
@@ -394,14 +425,21 @@ class Watcher:
                 key = (port, direction, policy['revision'])
                 selected.add(key)
                 try:
-                    shape_ok = not rate or matches_shape(q, rate)
-                    if state.get('invalid_shape') == rate and not shape_ok:
+                    settle = state.get('queue_settle_until')
+                    if settle is not None and now >= settle and (
+                            q.get('backlog', 0) <= queue_capacity(rate)
+                            or now >= settle + QUEUE_SETTLE_MAX_SECONDS - QUEUE_SETTLE_SECONDS):
+                        state.pop('queue_settle_until')
+                        save_runtime(info)
+                    latency = shaping_latency(policy, direction, state)
+                    shape_ok = not rate or matches_shape(q, rate, latency)
+                    if state.get('invalid_shape') == [rate, latency] and not shape_ok:
                         continue
                     if deleting or check_all or not shape_ok or 'invalid_shape' in state:
                         if kernel is None:
                             kernel = Kernel(config['iface'], prepare=bool(policies))
-                        if not kernel.healthy(port, direction, rate):
-                            kernel.configure(port, direction, rate)
+                        if not kernel.healthy(port, direction, rate, latency):
+                            kernel.configure(port, direction, rate, latency)
                             self.streams.pop(key, None)
                             state['error'] = None
                             continue
@@ -411,18 +449,24 @@ class Watcher:
                         continue
                     change = self.measure(policy, direction, state, key, q, now)
                     if change:
+                        new_rate = target(policy, direction, state)
+                        if new_rate < rate:
+                            state['queue_settle_until'] = now + QUEUE_SETTLE_SECONDS
+                        else:
+                            state.pop('queue_settle_until', None)
+                        rate = new_rate
+                        latency = shaping_latency(policy, direction, state)
                         # Persist the transition before changing the rate. A restarted
                         # watchdog reconciles the pending rate against the same state.
                         save_runtime(info)
-                        rate = target(policy, direction, state)
-                        Kernel(config['iface']).configure(port, direction, rate)
+                        Kernel(config['iface']).configure(port, direction, rate, latency)
                         print(f'{port} {direction}: {change}', flush=True)
                 except Error as exc:
                     if state.get('error') != str(exc):
                         print(f'{port} {direction}: {exc}', file=sys.stderr, flush=True)
                     state['error'] = str(exc)
                     if isinstance(exc, ShapeError):
-                        state['invalid_shape'] = rate
+                        state['invalid_shape'] = [rate, latency]
                     self.streams.pop(key, None)
             if deleting and all(not status.get('error') for status in statuses.values()):
                 deleted.append(port)
@@ -584,7 +628,8 @@ def apply_port(config, port, policy, status=None):
     preflight_port(kernel, port, policy)
     status = status or {}
     for d in DIRS:
-        kernel.configure(port, d, target(policy, d, status.get(d, {})))
+        state = status.get(d, {})
+        kernel.configure(port, d, target(policy, d, state), shaping_latency(policy, d, state))
 
 
 def change_port(config, port, new):
@@ -649,7 +694,7 @@ def inspect(config, port=None, as_json=False, audit=False):
             state = states[d]
             rate = target(policy, d, state)
             try:
-                ok = kernel.healthy(port, d, rate)
+                ok = kernel.healthy(port, d, rate, shaping_latency(policy, d, state))
             except Error as exc:
                 ok = False
                 state = dict(state, error=str(exc))

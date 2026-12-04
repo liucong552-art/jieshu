@@ -66,6 +66,28 @@ class KernelVerificationTest(unittest.TestCase):
         wildcard = {'kind': 'bpf', 'protocol': 'all', 'pref': 10, 'options': {}}
         self.assertTrue(overlaps(wildcard, '40001', 'down'))
 
+    def test_flower_port_ranges_match_only_within_the_inclusive_range(self):
+        overlaps = portbw['overlaps_earlier_filter']
+        for field, direction in (('src_port', 'down'), ('dst_port', 'up')):
+            with self.subTest(direction=direction):
+                row = {'kind': 'flower', 'protocol': 'ip', 'pref': 10, 'options': {
+                    'keys': {'ip_proto': 'tcp', field: {'start': 40640, 'end': 40649}}}}
+                for port, blocked in ((40639, False), (40640, True), (40645, True),
+                                      (40649, True), (40650, False)):
+                    self.assertEqual(overlaps(row, str(port), direction), blocked)
+                row['options']['keys'][field] = {'start': 40640}
+                self.assertTrue(overlaps(row, '40650', direction))
+
+    def test_single_unconditional_continue_leaves_later_filters_reachable(self):
+        overlaps = portbw['overlaps_earlier_filter']
+        action = {'kind': 'gact', 'control_action': {'type': 'continue'}, 'prob': {'random_type': 'none'}}
+        row = {'kind': 'matchall', 'protocol': 'all', 'pref': 10, 'options': {'actions': [action]}}
+        self.assertFalse(overlaps(row, '40001', 'down'))
+        action['prob']['random_type'] = 'netrand'
+        self.assertTrue(overlaps(row, '40001', 'down'))
+        action['control_action']['type'] = 'pass'
+        self.assertTrue(overlaps(row, '40001', 'down'))
+
 
 class InterruptedDeletionTest(unittest.TestCase):
     def test_record_is_removed_only_after_both_directions_are_clean(self):
@@ -91,6 +113,40 @@ class InterruptedDeletionTest(unittest.TestCase):
                 self.assertEqual(port in conf['ports'], fail_down)
                 self.assertEqual(port in info, fail_down)
                 self.assertEqual(save_state.call_count, int(not fail_down))
+
+
+class RateTransitionTest(unittest.TestCase):
+    def test_reduced_rate_is_applied_with_the_previous_queue_capacity(self):
+        policy = portbw['policy_data']({'up': 40_000_000, 'down': 40_000_000},
+                                       {'limit': {'up': 18_000_000, 'down': 18_000_000}})
+        status = {'phase': 'hold', 'queue_settle_until': 4}
+        self.assertEqual(portbw['target'](policy, 'down', status), 18_000_000)
+        self.assertEqual(portbw['shaping_latency'](policy, 'down', status), 355555)
+        policy['auto']['limit']['down'] = 1_000_000
+        self.assertEqual(portbw['shaping_latency'](policy, 'down', status), 400000)
+        status.pop('queue_settle_until')
+        self.assertEqual(portbw['shaping_latency'](policy, 'down', status), 160000)
+
+    def test_queue_returns_to_normal_when_drained_or_grace_expires(self):
+        for now, backlog in ((4, 1000), (9, 900000)):
+            with self.subTest(now=now, backlog=backlog):
+                port = '40001'
+                policy = portbw['policy_data']({'up': 40_000_000, 'down': 40_000_000},
+                    {'limit': {'up': 18_000_000, 'down': 18_000_000}})
+                conf = {'iface': 'test', 'ports': {port: policy}}
+                info = {}
+                state = portbw['status_for'](info, port, policy)['down']
+                state.update(phase='hold', until=60, queue_settle_until=4)
+                kernel = Mock()
+                kernel.healthy.return_value = False
+                with patch.dict(portbw['Watcher'].run.__globals__, {
+                    'Kernel': Mock(return_value=kernel), 'clock': lambda: now,
+                    'qdiscs': lambda: [{'root': True, 'dev': 'pbwtd40001', 'backlog': backlog}],
+                    'save_runtime': Mock(),
+                }):
+                    portbw['Watcher']().run(conf, info)
+                self.assertNotIn('queue_settle_until', state)
+                kernel.configure.assert_any_call(port, 'down', 18_000_000, 160000)
 
 
 if __name__ == '__main__':
