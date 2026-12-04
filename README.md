@@ -523,6 +523,8 @@ TZ=Asia/Shanghai journalctl -u pq-reset.service -n 50 --no-pager
 
 <a id="portbw"></a>
 
+在干净系统上验证 TBF 端口整形时，见 [portbw TBF 版的安装和使用](portbw-tbf/README.md)。
+
 ### 自动限速标准：40→18 Mbps，持续 45 秒触发
 
 在实际需要限速的服务器执行；示例端口为 `40000`。整行复制即可：
