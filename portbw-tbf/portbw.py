@@ -33,6 +33,10 @@ class Error(Exception):
     pass
 
 
+class ShapeError(Error):
+    pass
+
+
 def command(*args):
     try:
         result = subprocess.run(args, text=True, capture_output=True, timeout=8,
@@ -110,7 +114,8 @@ def filter_cookie(port, direction, pref):
 
 
 def bucket(rate):
-    return max(96 * 1024, (rate + 7999) // 8000)
+    # A large bucket at very low rates can overflow tc's transmit-time field.
+    return max(2048, min(96 * 1024, rate // 8), (rate + 7999) // 8000)
 
 
 def links():
@@ -129,9 +134,21 @@ def matches_shape(root, rate):
     if root.get('kind') != 'tbf' or root.get('handle') != '1:':
         return False
     opts = root.get('options', {})
+    burst = bucket(rate)
+    # tc reconstructs the burst size from scheduler ticks and rounds it down.
     return (opts.get('rate') == rate // 8
-            and abs(opts.get('burst', -1) - bucket(rate)) <= 8
+            and abs(opts.get('burst', -1) - burst) <= max(8, burst // 1000)
             and abs(opts.get('lat', -1) - LATENCY) <= 100)
+
+
+def overlaps_earlier_filter(row, port, direction):
+    keys = row['options'].get('keys', {}) if row.get('kind') == 'flower' else {}
+    field = FIELD[direction]
+    match_port = keys.get(field)
+    if isinstance(match_port, int) and field + '_mask' not in keys and match_port != int(port):
+        return False
+    return any(row['pref'] <= pref and row.get('protocol') in (family, 'all')
+               and keys.get('ip_proto') in (None, proto) for pref, family, proto in MATCHES)
 
 
 class Kernel:
@@ -165,10 +182,15 @@ class Kernel:
         expected = {pref: (family, proto) for pref, family, proto in MATCHES}
         for row in self.filters[direction]:
             slot = row.get('pref')
-            if row.get('chain', 0) != 0 or slot not in expected:
+            if row.get('chain', 0) != 0:
+                continue
+            opts = row['options']
+            owned_slot = slot in expected and opts.get('handle') == filter_handle(port)
+            if installing and not owned_slot and overlaps_earlier_filter(row, port, direction):
+                raise Error(f'{self.iface} {HOOK[direction]} 优先级 {slot} 的 tc 规则可能挡住端口 {port} 限速')
+            if slot not in expected:
                 continue
             family, proto = expected[slot]
-            opts = row['options']
             if opts.get('handle') != filter_handle(port):
                 if installing and (row.get('kind') != 'flower' or row.get('protocol') != family):
                     raise Error(f'{self.iface} {HOOK[direction]} 优先级 {slot} 被占用')
@@ -189,6 +211,11 @@ class Kernel:
             existing[slot] = dest == name
         return existing
 
+    def check_rate(self, rate):
+        mtu = self.links[self.iface]['mtu']
+        if rate and bucket(rate) < mtu + 64:
+            raise ShapeError(f'{mbps(rate)} Mbps 的队列无法容纳 {self.iface} 的 MTU {mtu}')
+
     def configure(self, port, direction, rate):
         name = ifb_name(port, direction)
         device = self.device(port, direction)
@@ -205,6 +232,7 @@ class Kernel:
             return
         if not self.clsact:
             raise Error(f'{self.iface} 缺少 clsact')
+        self.check_rate(rate)
         if not device:
             command('ip', 'link', 'add', 'name', name, 'type', 'ifb')
             try:
@@ -220,6 +248,9 @@ class Kernel:
             operation = 'change' if root.get('kind') == 'tbf' and root.get('handle') == '1:' else 'replace'
             command('tc', 'qdisc', operation, 'dev', name, 'root', 'handle', '1:', 'tbf',
                     'rate', f'{rate}bit', 'burst', str(bucket(rate)), 'latency', f'{LATENCY}us')
+            rows = query('tc', '-j', 'qdisc', 'show', 'dev', name, 'root')
+            if not any(matches_shape(row, rate) for row in rows if row.get('root')):
+                raise ShapeError(f'{name} 的内核队列无法应用 {mbps(rate)} Mbps 和预期缓冲参数')
         for pref, family, proto in MATCHES:
             if not existing.get(pref, False):
                 operation = 'replace' if pref in existing else 'add'
@@ -264,6 +295,44 @@ class Load:
         return sum(b - max(a, cutoff) for a, b in self.samples)
 
 
+class Saturation:
+    """Measure average rate and queue pressure across the same time window."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.samples = deque()
+        self.bits = 0.0
+        self.pressured = 0.0
+        self.last_busy = None
+
+    def add(self, start, end, wire, pressure, base):
+        busy = pressure and wire >= base * .5
+        if self.last_busy is not None and (start if busy else end) - self.last_busy > 3.3:
+            self.samples.clear()
+            self.bits = self.pressured = 0.0
+            self.last_busy = None
+        if busy:
+            self.last_busy = end
+        if self.last_busy is None:
+            return 0, None, False
+        elapsed = end - start
+        self.samples.append((start, end, wire, busy))
+        self.bits += elapsed * wire
+        self.pressured += elapsed * busy
+        cutoff = end - self.seconds
+        while self.samples[0][1] <= cutoff:
+            a, b, rate, had_pressure = self.samples.popleft()
+            self.bits -= (b - a) * rate
+            self.pressured -= (b - a) * had_pressure
+        a, _, rate, had_pressure = self.samples[0]
+        trim = max(0, cutoff - a)
+        duration = end - max(a, cutoff)
+        average = (self.bits - trim * rate) / duration
+        ready = (a <= cutoff and busy and average >= base * .95
+                 and self.pressured - trim * had_pressure >= self.seconds * .8)
+        return duration, average, ready
+
+
 def mode(policy, state):
     return state.get('phase', 'monitor') if policy.get('auto') else 'static'
 
@@ -290,6 +359,14 @@ def status_for(info, port, policy):
     return current['dirs']
 
 
+def finish_deletions(config, info, ports):
+    if ports:
+        for port in ports:
+            del config['ports'][port]
+            info.pop(port, None)
+        save(STATE, config, durable=True)
+
+
 class Watcher:
     def __init__(self):
         self.streams = {}
@@ -306,8 +383,10 @@ class Watcher:
             self.next_audit = now + 10
         kernel = None
         selected = set()
+        deleted = []
         for port, policy in policies.items():
             statuses = status_for(info, port, policy)
+            deleting = not any(policy['base'].values())
             for direction in DIRS:
                 state = statuses[direction]
                 rate = target(policy, direction, state)
@@ -315,7 +394,10 @@ class Watcher:
                 key = (port, direction, policy['revision'])
                 selected.add(key)
                 try:
-                    if check_all or (rate and not matches_shape(q, rate)):
+                    shape_ok = not rate or matches_shape(q, rate)
+                    if state.get('invalid_shape') == rate and not shape_ok:
+                        continue
+                    if deleting or check_all or not shape_ok or 'invalid_shape' in state:
                         if kernel is None:
                             kernel = Kernel(config['iface'], prepare=bool(policies))
                         if not kernel.healthy(port, direction, rate):
@@ -323,19 +405,28 @@ class Watcher:
                             self.streams.pop(key, None)
                             state['error'] = None
                             continue
-                    state['error'] = None
+                        state.pop('invalid_shape', None)
+                        state['error'] = None
+                    if deleting or state.get('error'):
+                        continue
                     change = self.measure(policy, direction, state, key, q, now)
                     if change:
                         # Persist the transition before changing the rate. A restarted
                         # watchdog reconciles the pending rate against the same state.
                         save_runtime(info)
-                        Kernel(config['iface']).configure(port, direction, target(policy, direction, state))
+                        rate = target(policy, direction, state)
+                        Kernel(config['iface']).configure(port, direction, rate)
                         print(f'{port} {direction}: {change}', flush=True)
                 except Error as exc:
                     if state.get('error') != str(exc):
                         print(f'{port} {direction}: {exc}', file=sys.stderr, flush=True)
                     state['error'] = str(exc)
+                    if isinstance(exc, ShapeError):
+                        state['invalid_shape'] = rate
                     self.streams.pop(key, None)
+            if deleting and all(not status.get('error') for status in statuses.values()):
+                deleted.append(port)
+        finish_deletions(config, info, deleted)
         self.streams = {k: v for k, v in self.streams.items() if k in selected}
         save_runtime(info)
 
@@ -356,6 +447,7 @@ class Watcher:
         pressure = (count[1] - previous[1]) / elapsed >= 3 if valid else False
         state.update(mbps=round(wire/1e6, 3) if valid else None, drops=count[2],
                      backlog=queue.get('backlog', 0), seconds=0)
+        state.pop('window_mbps', None)
         if not settings:
             return None
         if mode_now == 'hold':
@@ -378,12 +470,21 @@ class Watcher:
             return None
         base = policy['base'][direction]
         trigger = settings['trigger_bp']
-        active = (wire * 10000 >= base * (9500 if trigger == 10000 else trigger)
-                  and (pressure or trigger < 10000))
-        load = stream.setdefault('load', Load(settings['after']))
-        qualified = load.add(start, now, active)
+        load = stream.get('load')
+        if trigger == 10000:
+            if load is None:
+                stream['load'] = load = Saturation(settings['after'])
+            qualified, average, ready = load.add(start, now, wire, pressure, base)
+            if average is not None:
+                state['window_mbps'] = round(average / 1e6, 3)
+        else:
+            active = wire * 10000 >= base * trigger
+            if load is None:
+                stream['load'] = load = Load(settings['after'])
+            qualified = load.add(start, now, active)
+            ready = active and qualified >= settings['after']
         state['seconds'] = round(qualified, 2)
-        if active and qualified >= settings['after']:
+        if ready:
             state.update(phase='hold', until=now+settings['hold'], seconds=0)
             stream.pop('load', None)
             return f'自动降速 {mbps(settings["limit"][direction])} Mbps'
@@ -471,6 +572,9 @@ def policy_data(base, auto=None):
 def preflight_port(kernel, port, policy):
     for d in DIRS:
         kernel.device(port, d)
+        kernel.check_rate(policy['base'][d])
+        if policy.get('auto'):
+            kernel.check_rate(policy['auto']['limit'][d])
         kernel.rules(port, d, installing=bool(policy['base'][d]))
 
 
@@ -518,8 +622,7 @@ def change_port(config, port, new):
             print(f'回退待修复: {rollback}', file=sys.stderr)
         raise exc
     if new is empty:
-        del ports[port]
-        save(STATE, config, durable=True)
+        finish_deletions(config, info, [port])
     info.pop(port, None)
     save_runtime(info)
     print(f'{port} 已更新')
@@ -564,12 +667,15 @@ def inspect(config, port=None, as_json=False, audit=False):
             print(f'{row["port"]} {label}')
             for d, view in row['directions'].items():
                 measured = view.get('mbps')
+                average = view.get('window_mbps')
                 phase = view['phase']
                 status = 'OK' if view['healthy'] else '异常'
                 remaining = max(0, view['until']-clock()) if view.get('until') is not None and phase in ('hold','cooldown') else 0
+                progress = (f'  窗口={view.get("seconds", 0):g}s  均速={average:g} Mbps' if average is not None
+                            else f'  满载={view.get("seconds", 0):g}s')
                 print(f'  {d}: {mbps(view["target"])} Mbps  {phase}  内核={status}'
                       f'  采样={measured if measured is not None else "-"} Mbps'
-                      f'  满载={view.get("seconds", 0):g}s  等待={remaining:.0f}s'
+                      f'{progress}  等待={remaining:.0f}s'
                       f'  丢包={view.get("drops", 0)}')
                 if view.get('error'):
                     print(f'    {view["error"]}')
@@ -648,6 +754,10 @@ def execute(args):
             info = runtime()
             for port, policy in ports.items():
                 apply_port(config, port, policy, status_for(info, port, policy))
+            deleted = [port for port, policy in ports.items() if not any(policy['base'].values())]
+            if deleted:
+                finish_deletions(config, info, deleted)
+                save_runtime(info)
             return 0
         port = args.port
         if args.cmd == 'set':
