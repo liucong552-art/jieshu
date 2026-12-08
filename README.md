@@ -24,7 +24,7 @@
 | SOCKS5 今天 / 某端口每日流量 | `socks5-traffic` / `socks5-traffic 41004`（[说明](#socks5-daily)） |
 | SOCKS5 连接链接 | `socks5 link 41004` |
 | SOCKS5 使用审计／共享与滥用线索 | [查看审计](#socks5-access) |
-| NAT 出口机运行状态 | 在 NAT 出口机执行 `bash /root/nat.sh status` |
+| WG-NAT 接口、Peer、Endpoint 与握手 | NAT 出口机执行 `jieshu-wg status wg-exit`，VLESS VPS 执行 `jieshu-wg status wg-nat` |
 | 导出有效临时节点订阅（生成文件） | [导出订阅](#subscription) |
 | 配额重置日期、限速采样进度、精确字节等 | [按需补充查询](#advanced-queries) |
 
@@ -127,26 +127,15 @@ vless_traffic 40002 --json
 up / down 分别为上传 / 下载；没有自动降速日志不代表基础限速失效。可查历史受 journald 轮替、容量和保留策略限制。
 
 ```bash
-TZ=Asia/Shanghai journalctl -u portbw-watch.service \
-  --since '24 hours ago' --no-pager -o short-iso \
-  | grep -E '自动降速|恢复基础速度|失败|Error|Traceback' \
-  || echo '最近24小时没有匹配的降速、恢复或报错日志'
+TZ=Asia/Shanghai journalctl -u portbw-watch.service --since '24 hours ago' --no-pager -o short-iso | grep -E '自动降速|恢复基础速度|失败|Error|Traceback' || echo '最近24小时没有匹配的降速、恢复或报错日志'
 ```
 
 ```bash
-PORT=40002
-TZ=Asia/Shanghai journalctl -u portbw-watch.service \
-  --since '24 hours ago' --no-pager -o short-iso \
-  | grep -E "${PORT} (up|down): (自动降速|恢复基础速度)" \
-  || echo "最近24小时端口 ${PORT} 没有降速或恢复记录"
+PORT=40002; TZ=Asia/Shanghai journalctl -u portbw-watch.service --since '24 hours ago' --no-pager -o short-iso | grep -E "${PORT} (up|down): (自动降速|恢复基础速度)" || echo "最近24小时端口 ${PORT} 没有降速或恢复记录"
 ```
 
 ```bash
-PORT=40002
-TZ=Asia/Shanghai journalctl -u portbw-watch.service \
-  --no-pager -o short-iso \
-  | grep -E "${PORT} (up|down): (自动降速|恢复基础速度)" \
-  || echo "端口 ${PORT} 没有尚存的降速或恢复历史记录"
+PORT=40002; TZ=Asia/Shanghai journalctl -u portbw-watch.service --no-pager -o short-iso | grep -E "${PORT} (up|down): (自动降速|恢复基础速度)" || echo "端口 ${PORT} 没有尚存的降速或恢复历史记录"
 ```
 
 </details>
@@ -483,32 +472,7 @@ pq_audit.sh
 在 VLESS VPS 上执行，仅修改开头的 `PORT`。输出北京时间和距离预定重置时间的剩余时长，不清零流量，也不修改自动重置日期。
 
 ```bash
-PORT=40001
-META="/var/lib/vless-reality/quota/${PORT}.env"
-
-if [ ! -f "$META" ]; then
-    echo "未找到端口 $PORT 的配额配置"
-else
-    NEXT=$(awk -F= '$1=="NEXT_RESET_EPOCH"{print $2;exit}' "$META")
-    INTERVAL=$(awk -F= '$1=="RESET_INTERVAL_SECONDS"{print $2;exit}' "$META")
-
-    if [[ "$NEXT" =~ ^[0-9]+$ && "$INTERVAL" =~ ^[0-9]+$ ]] && (( NEXT > 0 && INTERVAL > 0 )); then
-        NOW=$(date +%s)
-        echo "端口：$PORT"
-        echo "下次重置（北京时间）：$(TZ=Asia/Shanghai date -d "@$NEXT" '+%Y-%m-%d %H:%M:%S')"
-
-        if (( NEXT > NOW )); then
-            S=$((NEXT - NOW))
-            printf "剩余：%d天 %d小时 %d分钟 %d秒\n" \
-                $((S/86400)) $((S%86400/3600)) \
-                $((S%3600/60)) $((S%60))
-        else
-            echo "已到预定重置时间，请检查重置定时器"
-        fi
-    else
-        echo "此端口未启用自动流量重置，或重置配置无效"
-    fi
-fi
+PORT=40001; META="/var/lib/vless-reality/quota/${PORT}.env"; if [ ! -f "$META" ]; then echo "未找到端口 $PORT 的配额配置"; else NEXT=$(awk -F= '$1=="NEXT_RESET_EPOCH"{print $2;exit}' "$META"); INTERVAL=$(awk -F= '$1=="RESET_INTERVAL_SECONDS"{print $2;exit}' "$META"); if [[ "$NEXT" =~ ^[0-9]+$ && "$INTERVAL" =~ ^[0-9]+$ ]] && (( NEXT > 0 && INTERVAL > 0 )); then NOW=$(date +%s); echo "端口：$PORT"; echo "下次重置（北京时间）：$(TZ=Asia/Shanghai date -d "@$NEXT" '+%Y-%m-%d %H:%M:%S')"; if (( NEXT > NOW )); then S=$((NEXT - NOW)); printf "剩余：%d天 %d小时 %d分钟 %d秒\n" $((S/86400)) $((S%86400/3600)) $((S%3600/60)) $((S%60)); else echo "已到预定重置时间，请检查重置定时器"; fi; else echo "此端口未启用自动流量重置，或重置配置无效"; fi; fi
 ```
 
 `NEXT_RESET_EPOCH` 是配置中的预定时间。项目的 `pq-reset.timer` 在开机约 15 分钟后首次检查，之后通常每小时检查一次；达到预定时间后可能需等下一轮检查才实际重置。出现“已到预定重置时间”时，可以先查询定时器和执行日志：
@@ -687,7 +651,8 @@ SOCKS5 与 VLESS 使用**同一套独立 `portbw` 限速方法**，无需重复�
 | 到点还没看到配额重置 | 是否启用周期、节点是否已到期、是否尚未轮到定时器 | 看[重置日期](#quota-reset-time)和 `pq-reset.timer` / service 日志 |
 | 下载速度没有准确显示 5 MB/s | Mbps 与 MB/s 是否混淆、方向与本机端口是否正确、网络是否受限 | 先看 `portbw report`，再按异常情况选择[补充查询](#advanced-queries) |
 | 删节点后同端口仍被限速或封禁 | 独立 portbw、端口暂停、来源黑名单是否还有规则 | 分别按[限速](#portbw) / [封禁](#port-block)查询和处理；删节点不等于移除全部手工规则 |
-| 重启后短时间 WG-NAT 不通 | WG 握手、路由、监听和看门狗日志 | 按[WG-NAT](#wg-nat) / [看门狗规则](#release-notes)检查恢复过程；不要反复 `nat.sh init/add` |
+| 重启后短时间 WG-NAT 不通 | 两端恢复定时器、Peer 握手、标记路由和 VPS 出口 | 先确认接口是否处于维护模式，再结合下面的 WG-NAT 日志和[看门狗规则](#release-notes)定位 |
+| 只有一个 WG Peer 不通 | 该 Peer 的期望 Endpoint、当前 Endpoint、域名解析及握手 | 对照 NAT 端 `jieshu-wg status wg-exit` 和 `getent ahostsv4`，用同名 `add` 修正该 Peer 的资料 |
 
 `systemctl status` 有时进入分页界面，按 `q` 退出。命令显示 `inactive` 不一定都是故障：按需运行的 oneshot 采集服务执行后退出是正常情况，应结合 timer 状态和日志判断。
 
@@ -744,15 +709,25 @@ ip -6 addr show scope global
 
 #### WG-NAT
 
-```bash
-/usr/local/sbin/wg_nat_healthcheck.sh
-```
-
-仍有问题时，在 NAT 出口机执行：
+在 VLESS VPS 检查状态、实际出口和日志：
 
 ```bash
-bash /root/nat.sh status
+jieshu-wg status wg-nat
+WG_EXPECTED_EXIT_IP=203.0.113.10 /usr/local/sbin/wg_nat_healthcheck.sh
+TZ=Asia/Shanghai journalctl -u wg-quick@wg-nat.service -u jieshu-wg-reconcile@wg-nat.service -u wg-nat-guard@wg-nat.service -u vless-managed-watchdog.service -n 100 --no-pager
 ```
+
+将 `203.0.113.10` 替换为预期的 NAT 公网出口 IPv4。接口已启动但握手为空时，优先核对两端公钥、地址及接收侧 UDP 端口。握手正常但出口不通时，检查 VPS 的 mark 路由和 NAT 的转发与 MASQUERADE。
+
+在 NAT 出口机检查单 Peer 域名和协调器：
+
+```bash
+jieshu-wg status wg-exit
+getent ahostsv4 hy2.example.com
+TZ=Asia/Shanghai journalctl -u wg-quick@wg-exit.service -u jieshu-wg-reconcile@wg-exit.service -u wg-exit-firewall@wg-exit.service -n 100 --no-pager
+```
+
+`endpoint_unresolved` 表示这一轮 NSS 没有给该 Peer 提供可用地址。若 `getent` 返回与公网 DNS 不同的地址，检查本机 hosts。修正来源后由协调器重试，也可用第 6.2 节的自愈命令主动检查一轮。
 
 </details>
 
@@ -784,46 +759,13 @@ bash /root/nat.sh status
 #### 1. 临时封禁（只改 PORT）
 
 ```bash
-(
-PORT=40022
-[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || { echo "❌ 端口无效"; exit 1; }
-T="pause_vless_$PORT"
-if ! nft list table inet "$T" >/dev/null 2>&1; then
-  nft -f - >/dev/null 2>&1 <<EOF
-add table inet $T
-add chain inet $T input { type filter hook input priority -20; policy accept; }
-add rule inet $T input iifname != "lo" tcp dport $PORT reject with tcp reset
-add rule inet $T input iifname != "lo" udp dport $PORT drop
-EOF
-fi
-R=$(nft list chain inet "$T" input 2>/dev/null) || R=""
-if grep -Fq "iifname != \"lo\" tcp dport $PORT reject with tcp reset" <<<"$R" &&
-   grep -Fq "iifname != \"lo\" udp dport $PORT drop" <<<"$R"; then
-  echo "✅ $PORT 已临时封禁（IPv4 + IPv6 + TCP + UDP）"
-else
-  echo "❌ $PORT 封禁失败或存在旧版规则；如存在旧版临时表，请先执行第 2 条解封，再重试"
-  exit 1
-fi
-)
+( PORT=40022; [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || { echo "❌ 端口无效"; exit 1; }; T="pause_vless_$PORT"; if ! nft list table inet "$T" >/dev/null 2>&1; then nft -f - >/dev/null 2>&1 <<< "add table inet $T"$'\n'"add chain inet $T input { type filter hook input priority -20; policy accept; }"$'\n'"add rule inet $T input iifname != \"lo\" tcp dport $PORT reject with tcp reset"$'\n'"add rule inet $T input iifname != \"lo\" udp dport $PORT drop"; fi; R=$(nft list chain inet "$T" input 2>/dev/null) || R=""; if grep -Fq "iifname != \"lo\" tcp dport $PORT reject with tcp reset" <<<"$R" && grep -Fq "iifname != \"lo\" udp dport $PORT drop" <<<"$R"; then echo "✅ $PORT 已临时封禁（IPv4 + IPv6 + TCP + UDP）"; else echo "❌ $PORT 封禁失败或存在旧版规则；如存在旧版临时表，请先执行第 2 条解封，再重试"; exit 1; fi; )
 ```
 
 #### 2. 解除封禁（只改 PORT，删除本功能的整张表）
 
 ```bash
-(
-PORT=40022
-[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || { echo "❌ 端口无效"; exit 1; }
-T="pause_vless_$PORT"
-if nft list table inet "$T" >/dev/null 2>&1; then
-  nft delete table inet "$T" >/dev/null 2>&1
-fi
-if nft list table inet "$T" >/dev/null 2>&1; then
-  echo "❌ $PORT 解封失败，临时封禁表仍存在"
-  exit 1
-else
-  echo "✅ $PORT 已解封，临时表、链、规则均已删除"
-fi
-)
+( PORT=40022; [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || { echo "❌ 端口无效"; exit 1; }; T="pause_vless_$PORT"; if nft list table inet "$T" >/dev/null 2>&1; then nft delete table inet "$T" >/dev/null 2>&1; fi; if nft list table inet "$T" >/dev/null 2>&1; then echo "❌ $PORT 解封失败，临时封禁表仍存在"; exit 1; else echo "✅ $PORT 已解封，临时表、链、规则均已删除"; fi; )
 ```
 
 #### 3. 查询所有临时封禁端口（自动查询，无需填写 PORT）
@@ -1017,10 +959,10 @@ socks5 del 41004                    # 删除本机端口 41004 对应的 SOCKS5 
 - SOCKS5 的系统验收范围见[SOCKS5 安装说明](#socks5)；端口限速需要 Debian/Ubuntu + systemd。
 - 一个 A 记录指向 VLESS VPS 公网 IPv4 的域名；创建 IPv6 临时节点时，另备一个 AAAA 记录指向该 VPS 的域名。
 - 放行主节点 TCP 端口（默认 `443`）及实际使用的临时节点 TCP 端口（默认分配范围 `40000–50050`）。
-- WG-NAT 使用的 UDP 端口默认是 `51820`，需结合两端防火墙与实际部署放行。
+- WG-NAT 默认由 NAT 主动连接 VPS，VPS 默认监听 UDP `51820`。按实际方向和端口放行接收侧；NAT 本端监听端口与 VPS 目标端口分开配置。
 - 本文命令使用 **Bash**；端口、域名、公钥和 Peer 名称均需替换为自己的实际值。
 
-> `nat.sh` 在 NAT 出口机运行，`vpswg.sh` 和 `natjichang.sh` 在 VLESS VPS 运行。建议使用随仓库交付的 [WG-NAT 恢复组件和迁移流程](docs/wg-nat-recovery.md)。接管后可在线新增和删除 Peer。单文件旧模式仍适用原有维护窗口要求。
+> 第 6.2 节是一键初始化与首次回填。已有 NAT 机和 VLESS VPS 使用[第 6.6 节的安全升级命令](#maintenance)，保留原 WG 密钥、地址和节点资料。
 
 ### 先确认运行位置
 
@@ -1030,6 +972,7 @@ socks5 del 41004                    # 删除本机端口 41004 对应的 SOCKS5 
 | `vpswg.sh` | VLESS VPS | 配置 WG-NAT 的 VPS 端 |
 | `natjichang.sh` | VLESS VPS | 安装 WG-NAT 临时节点工具 |
 | `nat.sh` | NAT 出口机 | 管理一个或多个 VPS 共用的 NAT 出口 |
+| `wg-reconcile.py` / `jieshu-wg` | NAT 出口机、VLESS VPS | 接管 WireGuard 接口、在线管理 Peer、定期恢复及状态查询 |
 | `traffic.py` | VLESS VPS | 可选：每日流量统计 |
 | `portbw-install.sh`、`portbw.py` | 实际需要限速的服务器 | 可选：按本机端口限速 |
 | `socks5-install.sh`、`socks5.py`、`socks5-traffic.py`、`socks5-audit.py` | 独立 SOCKS5 主机 | 可选：SOCKS5 账号、流量与访问审计 |
@@ -1065,7 +1008,7 @@ nano /etc/default/vless-reality
 
 下面是**配置文件内容示例**，写入编辑器，不是终端执行命令：
 
-```bash
+```ini
 PUBLIC_DOMAIN=proxy.example.com
 PUBLIC_IPV6_DOMAIN=
 CAMOUFLAGE_DOMAIN=www.apple.com
@@ -1146,20 +1089,17 @@ ss -ltn '( sport = :443 )'
 
 WG-NAT 让 VLESS VPS 上的指定临时节点通过另一台机器的公网 IPv4 出口访问互联网。
 
+两端接管后，接口启动与 Peer 独立处理。单个 Peer 的 DNS 失败只影响该 Peer。NAT 和 VPS 各有一个恢复定时器，在接口启用且未进入维护模式时自动修复接口缺失。使用域名的 Peer 在握手失效后会重新解析，并在认证成功后记住可用地址。VPS 的标记 IPv4 流量走 WG 专用路由，隧道断开时保留拒绝路由和防火墙限制。标记的 IPv6 出站被拒绝，受管 NAT 节点的业务 DNS 随流量经 WG 发送。
+
 ### 1. 初始化 NAT 出口机
 
-在新 **NAT 出口机** 执行。已有 WG 接口按[在线迁移步骤](docs/wg-nat-recovery.md)操作。
+在全新 **NAT 出口机** 以 root 执行以下一行。命令安装依赖，从同一份仓库快照安装助手和管理脚本，再初始化并接管 `wg-exit`。已有出口机请走[安全升级](#maintenance)。
 
 ```bash
-WG_RELEASE='https://raw.githubusercontent.com/liucong552-art/jieshu/main'
-curl -fsSL "${WG_RELEASE}/wg-reconcile.py" -o /root/wg-reconcile.py &&
-  python3 /root/wg-reconcile.py install &&
-  curl -fsSL "${WG_RELEASE}/nat.sh" -o /root/nat.sh &&
-  chmod 700 /root/nat.sh &&
-  bash /root/nat.sh init
+( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ ! -e /etc/wireguard/wg-exit.conf && ! -e /etc/wireguard/wg-exit.env && ! -e /etc/wireguard/wg-exit.jieshu/state.json ]] || { echo '已有 wg-exit，请使用第 6.6 节的升级命令' >&2; exit 1; }; umask 077; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 iputils-ping; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/nat.sh'; bash -n "$D/nat.sh"; python3 "$D/wg-reconcile.py" install; install -m 700 "$D/nat.sh" /root/nat.sh; bash /root/nat.sh init )
 ```
 
-无法识别公网网卡时：
+无法识别公网网卡时，核对网卡名，再将初始化命令最后一段替换为以下内容。启用固定 NAT UDP 入站时，也应在首次初始化前设置 `WG_LISTEN_PORT`。
 
 ```bash
 WAN_IF=eth0 bash /root/nat.sh init
@@ -1167,15 +1107,10 @@ WAN_IF=eth0 bash /root/nat.sh init
 
 ### 2. 配置 VLESS VPS
 
-在新 **VLESS VPS** 执行。Python 3 需先可用。
+在已完成第 6.1 节、首次启用 WG-NAT 的 **VLESS VPS** 上以 root 执行以下一行。它安装依赖、生成 VPS 公钥，同时备好同一版本的接管助手和临时节点工具。第 4 步使用 NAT 分配的实际地址回填，再启用接管。这一顺序适用于第二台及后续 VPS。
 
 ```bash
-WG_RELEASE='https://raw.githubusercontent.com/liucong552-art/jieshu/main'
-curl -fsSL "${WG_RELEASE}/wg-reconcile.py" -o /root/wg-reconcile.py &&
-  python3 /root/wg-reconcile.py install &&
-  curl -fsSL "${WG_RELEASE}/vpswg.sh" -o /root/vpswg.sh &&
-  chmod 700 /root/vpswg.sh &&
-  bash /root/vpswg.sh
+( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ ! -e /etc/wireguard/wg-nat.conf && ! -e /etc/wireguard/wg-nat.env && ! -e /etc/wireguard/wg-nat.jieshu/state.json && ! -e /usr/local/sbin/jieshu-wg ]] || { echo '已有 WG-NAT 环境，请参照第 6.6 节升级' >&2; exit 1; }; umask 077; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/vpswg.sh' '*/natjichang.sh'; bash -n "$D/vpswg.sh"; bash -n "$D/natjichang.sh"; install -m 700 "$D/wg-reconcile.py" "$D/vpswg.sh" "$D/natjichang.sh" /root/; bash /root/vpswg.sh )
 ```
 
 脚本会输出 VPS WireGuard 公钥。以后忘记时，在 **VLESS VPS** 查询：
@@ -1198,11 +1133,15 @@ bash /root/nat.sh add hy2 hy2.example.com '这里替换成VPS公钥'
 - `hy2.example.com`：VLESS VPS 的公网 IPv4 域名，也可以直接填写公网 IPv4。
 - `'这里替换成VPS公钥'`：在 VLESS VPS 执行 `cat /etc/wireguard/wg-nat.pub` 得到的公钥。
 
-NAT 机会自动分配 WG 地址，并打印一条完整的 VPS 回填命令；**使用包含 Peer 探测功能的新版 `nat.sh` 执行 `add` 时**，还会尝试自动为本次新增/更新的 Peer 启用探测定时器（需安装 `ping`，且启动 systemd timer 成功）。如果探测启用失败，Peer 本身仍可能创建成功，请检查警告。**已经存在的旧 Peer 不会因为仅更新脚本文件或 VPS 的 V4 就自动启用探测**，可参考本节后面的 `probe-enable`。**共享 NAT 注意：`add` 会重启整个 WG 接口，其他 VPS 可能短暂断线，请选择维护窗口。**
+NAT 机会自动分配 WG 地址，并打印含实际 NAT 公钥和 VPS WG 地址的回填命令。已接管的 NAT 在线应用这条 Peer，其他 Peer 继续使用原接口和会话。域名一时解析不到时，登记仍可成功，协调器会继续为该 Peer 单独重试。
 
 ### 4. 回到 VPS 执行回填命令
 
-原样执行 NAT 机输出的命令。输出丢失时，可以重新执行上一步同名的 `nat.sh add`，NAT 机会再次打印回填命令。
+在新 VPS 用 NAT 输出的公钥与 WG 地址替换下一行的两个示例值。此命令先用实际分配的地址完成回填，再接管 `wg-nat`。输出丢失时，可在 NAT 重新执行上一步的同名 `add`。
+
+```bash
+/usr/local/sbin/wg_nat_set_peer.sh '替换成NAT公钥' '10.66.66.3/24' && python3 /root/wg-reconcile.py install && jieshu-wg migrate wg-nat vps
+```
 
 忘记 NAT 出口机公钥时，在 **NAT 出口机** 查询：
 
@@ -1210,10 +1149,10 @@ NAT 机会自动分配 WG 地址，并打印一条完整的 VPS 回填命令；*
 cat /etc/wireguard/wg-exit.pub
 ```
 
-回填完成后检查出口：
+回填并接管后检查出口。将示例 IP 换为 NAT 的实际公网出口 IPv4：
 
 ```bash
-/usr/local/sbin/wg_nat_healthcheck.sh
+WG_EXPECTED_EXIT_IP=203.0.113.10 /usr/local/sbin/wg_nat_healthcheck.sh
 ```
 
 出现以下结果后再继续：
@@ -1224,10 +1163,10 @@ OK EXIT_IP=x.x.x.x
 
 ### 5. 安装 WG-NAT 临时节点工具
 
-在 **VLESS VPS** 执行（下载脚本并安装 / 更新 WG-NAT 节点工具）：
+在 **VLESS VPS** 执行第 2 步下载好的同版本工具：
 
 ```bash
-curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/natjichang.sh' -o /root/natjichang.sh && chmod 700 /root/natjichang.sh && bash /root/natjichang.sh
+bash /root/natjichang.sh
 ```
 
 ### NAT 出口机管理
@@ -1248,7 +1187,7 @@ bash /root/nat.sh list
 bash /root/nat.sh status
 ```
 
-用于查看 WireGuard 接口、所有 VPS Peer、Endpoint 和握手状态。连接异常时先执行这条命令。
+用于查看接口是否处于维护模式、各 Peer 的期望与实际 Endpoint、握手及恢复状态。已接管时，`list` 和 `status` 都读取 `jieshu-wg` 的管理状态。
 
 #### 删除某台 VPS 的 NAT 接入记录
 
@@ -1258,7 +1197,7 @@ bash /root/nat.sh status
 bash /root/nat.sh del hy2
 ```
 
-`hy2` 只是示例。删除前先执行 `bash /root/nat.sh list`，复制需要删除的实际名称。删除时会停用对应探测，但会重启整个 WG 接口，其他 VPS 可能短暂断线。
+删除前先执行 `bash /root/nat.sh list`，核对实际名称，再用 `wg show wg-exit allowed-ips` 核对公钥与 `/32`。已接管时只在线删除这个 Peer，它会退出协调器的探测清单。在旧模式中，`add` / `del` 仍会重启共享接口。
 
 #### 更新 VPS 的域名、IP 或公钥
 
@@ -1268,7 +1207,13 @@ bash /root/nat.sh del hy2
 bash /root/nat.sh add hy2 hy2.example.com '当前VPS公钥'
 ```
 
-同名 `add` 会更新该 VPS 的连接信息，并保留原来分配的 WG 地址；更新时整个 WG 接口仍会重启。VPS 公钥可在 VLESS VPS 执行以下命令重新查询：
+已接管时，同名 `add` 只更新目标 Peer，并保留原分配的 WG 地址。旧握手仍可用时，协调器保留当前有效 Endpoint。需要为这一台 VPS 指定独立 UDP 端口时，用以下命令替代同名 `add`，以后更新时继续带上该端口：
+
+```bash
+jieshu-wg add wg-exit hy2 '当前VPS公钥' --endpoint hy2.example.com --port 51821
+```
+
+VPS 公钥可在 VLESS VPS 执行以下命令重新查询：
 
 ```bash
 cat /etc/wireguard/wg-nat.pub
@@ -1290,23 +1235,43 @@ cat /etc/wireguard/wg-exit.pub
 
 ```bash
 bash /root/nat.sh probe-once hy2        # 立即发送一次探测
-bash /root/nat.sh probe-status hy2      # 查看探测定时器
-bash /root/nat.sh probe-enable hy2      # 手动为旧 Peer 开启探测
+bash /root/nat.sh probe-status hy2      # 查看该 Peer 的探测开关
+bash /root/nat.sh probe-enable hy2      # 打开该 Peer 的周期探测
 bash /root/nat.sh probe-disable hy2     # 手动停止指定 Peer 探测
 ```
 
-上述探测命令本身不会重启 `wg-quick` 或修改其他 Peer 的密钥、Endpoint、WG 路由和防火墙；但 `probe-enable` **会**创建/启用对应的 systemd 探测任务。添加 Peer 时仅在自动启用成功的情况下才无需再执行 `probe-enable`。对于历史 Peer，可在确认映射后单独执行，无需重跑 `nat.sh add`。
+已接管的 NAT 使用接口级协调定时器。Peer 开关只控制该 Peer 的周期数据探测；端点恢复与 WireGuard 保活按各自规则运行。接管时会停止旧版按 Peer 创建的探测定时器。数据探测用于促成握手，实际效果以握手与连通性为准。
 
-**确认探测确实在运行（示例名称 `hy2`，NAT 机执行）：**
+**确认 NAT 协调器和握手：**
 
 ```bash
-systemctl is-enabled vr-wg-wg-exit-peer-probe@hy2.timer
-systemctl is-active vr-wg-wg-exit-peer-probe@hy2.timer
-TZ=Asia/Shanghai journalctl -u vr-wg-wg-exit-peer-probe@hy2.service -n 30 --no-pager
+systemctl is-active jieshu-wg-reconcile@wg-exit.timer
+TZ=Asia/Shanghai journalctl -u jieshu-wg-reconcile@wg-exit.service -n 30 --no-pager
 wg show wg-exit latest-handshakes
 ```
 
-`WG_PROBE_SENT` 只代表程序*尝试发送*了数据探测包，不代表对端已收到或真正握手成功；还需要结合实际握手时间和客户端连通性检查。无业务流量时握手时间不一定每 10 秒改变，WireGuard 会按协议需要协商新密钥。
+### 两端自愈、维护与接管
+
+每次执行对应主机的一行。手动自愈会立即检查接口并协调 Peer；启用维护模式后，协调器暂停对该接口的自动维护。需要主动停接口时，先开维护模式，再单独停止对应的 `wg-quick` 服务。完成维护后关掉维护模式，由定时器恢复。
+
+| 操作 | NAT 出口机 | VLESS VPS |
+|---|---|---|
+| 查看状态 | `jieshu-wg status wg-exit` | `jieshu-wg status wg-nat` |
+| 手动执行一轮自愈 | `systemctl start jieshu-wg-reconcile@wg-exit.service` | `systemctl start jieshu-wg-reconcile@wg-nat.service` |
+| 开启维护模式 | `jieshu-wg maintenance wg-exit on` | `jieshu-wg maintenance wg-nat on` |
+| 退出维护模式 | `jieshu-wg maintenance wg-exit off` | `jieshu-wg maintenance wg-nat off` |
+| 检查未接管的旧配置 | `jieshu-wg migrate wg-exit exit --observe` | `jieshu-wg migrate wg-nat vps --observe` |
+| 执行在线接管 | `jieshu-wg migrate wg-exit exit` | `jieshu-wg migrate wg-nat vps` |
+
+旧部署在安装助手并完成备份后才执行接管。已有 NAT 机和 VPS 的完整升级命令见[第 6.6 节](#maintenance)。
+
+**可选的 VPS 主动拨号。** 仅用于已确认 NAT 固定 UDP 入站可达的部署。以 `51830` 为例，在第 1 步首次执行 `init` 时设置 `WG_LISTEN_PORT=51830`。第 3 步把 VPS 域名改为 `-`，登记后仍按第 4 步回填实际地址并接管。接管后在 VPS 指定 NAT 的公网端点：
+
+```bash
+/usr/local/sbin/wg_nat_set_peer.sh '替换成NAT公钥' '10.66.66.3/24' 'nat.example.com:51830'
+```
+
+非默认接口与高级路由设置见[恢复组件说明](docs/wg-nat-recovery.md#行为与运维)。
 
 </details>
 
@@ -1345,8 +1310,7 @@ apt-get update && apt-get install -y curl ca-certificates python3 iproute2 nftab
 依赖安装成功后，下载两个配套文件；以下命令仅下载，不安装、不创建限速策略：
 
 ```bash
-curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/portbw-install.sh' -o /root/portbw-install.sh && \
-curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/portbw.py' -o /root/portbw.py
+curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/portbw-install.sh' -o /root/portbw-install.sh && curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/portbw.py' -o /root/portbw.py
 ```
 
 两次下载均成功后再继续。已有 portbw 的主机应看下面的升级说明，不要执行新安装流程。
@@ -1389,9 +1353,7 @@ portbw audit
 下面三步用 `&&` 串联，前一步失败时不会继续下一步；预检失败时先处理原因，不能跳过：
 
 ```bash
-bash /root/portbw-install.sh preflight-upgrade && \
-bash /root/portbw-install.sh upgrade && \
-bash /root/portbw-install.sh verify
+bash /root/portbw-install.sh preflight-upgrade && bash /root/portbw-install.sh upgrade && bash /root/portbw-install.sh verify
 ```
 
 全部成功后核对：
@@ -1453,7 +1415,7 @@ socks5-traffic --install            # 首次开启或更新每日流量采集
 <details>
 <summary>6.6 VLESS / WG-NAT / NAT / 每日统计的更新方法</summary>
 
-> **更新范围必须区分**：运行 `vless.sh` 仅刷新 VLESS 侧相关管理组件；NAT 出口机的 `/root/nat.sh`、VPS 侧 `vpswg.sh` 与 `natjichang.sh` 需要分别管理。GitHub 上的 `main` 更新不会自动修改 VPS 硬盘里的旧脚本；需在对应服务器执行下面的更新步骤。生产环境建议固定已验收的提交 URL，而不是每次自动跟随 `main`。
+> 以下 WG-NAT 命令用于已有安装。先确认服务商控制台和快照可用，再逐台升级及验收。命令将备份写入 `/root/wg-backups` 的独立目录，含密钥和业务配置，请限权保存。安装与升级命令的 `REF=main` 可替换为已经验收的完整提交 SHA。
 
 #### VLESS 管理工具
 
@@ -1479,9 +1441,22 @@ curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/traffic
 
 #### VLESS VPS 的 WG-NAT 工具
 
+在已有项目安装、使用默认 `wg-nat` 接口的 VPS 上以 root 执行。命令备份 WG、VLESS 配置和状态，下载同版本组件，接管尚未受管的接口，再更新 guard、VLESS 管理模块和 NAT 节点工具。已有受管接口跳过接管步骤。自定义接口名或路由参数先核对本机配置，保留其现有值。
+
 ```bash
-curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/vpswg.sh' -o /root/vpswg.sh && chmod 700 /root/vpswg.sh && bash /root/vpswg.sh
-curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/natjichang.sh' -o /root/natjichang.sh && chmod 700 /root/natjichang.sh && bash /root/natjichang.sh
+( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ -s /etc/wireguard/wg-nat.conf && -s /etc/wireguard/wg-nat.env && -d /var/lib/vless-reality && -d /usr/local/etc/xray && -d /usr/local/lib/vless-reality ]] || { echo '未找到现有 wg-nat 或 VLESS 模块，请核对环境' >&2; exit 1; }; umask 077; install -d -m 700 /root/wg-backups; B=$(mktemp -d /root/wg-backups/vps.XXXXXX); printf '备份目录：%s\n' "$B"; tar -C / -czf "$B/vps.tgz" etc/wireguard etc/systemd/system var/lib/vless-reality usr/local/etc/xray usr/local/lib/vless-reality; for F in /etc/default/vless-reality /root/vpswg.sh /root/vless.sh /root/natjichang.sh /usr/local/sbin/jieshu-wg /usr/local/sbin/wg_nat*.sh /usr/local/sbin/vless_*.sh; do if [[ -e "$F" ]]; then cp -a --parents -- "$F" "$B"; fi; done; iptables-save > "$B/iptables.rules"; ip6tables-save > "$B/ip6tables.rules"; nft list ruleset > "$B/nftables.rules"; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/vpswg.sh' '*/vless.sh' '*/natjichang.sh'; for F in vpswg.sh vless.sh natjichang.sh; do bash -n "$D/$F"; done; python3 "$D/wg-reconcile.py" install; if [[ ! -f /etc/wireguard/wg-nat.jieshu/state.json ]]; then jieshu-wg migrate wg-nat vps --observe; jieshu-wg migrate wg-nat vps; fi; install -m 700 "$D/vpswg.sh" "$D/vless.sh" "$D/natjichang.sh" /root/; bash /root/vpswg.sh; bash /root/vless.sh; bash /root/natjichang.sh; jieshu-wg status wg-nat )
+```
+
+查看握手和出口。将示例 IP 换为实际 NAT 公网出口 IPv4：
+
+```bash
+WG_EXPECTED_EXIT_IP=203.0.113.10 /usr/local/sbin/wg_nat_healthcheck.sh
+```
+
+已有 NAT 临时节点下次启动会加载新版业务 DNS 配置。确认出口和节点资料后，可在维护窗口逐个重启需要立即应用新配置的节点。先用 `vless_audit.sh` 核对真实 TAG，再替换命令中的整个示例单元名：
+
+```bash
+systemctl restart vless-temp-nat-20261208093000-a1b2.service
 ```
 
 #### NAT 出口机
@@ -1489,27 +1464,32 @@ curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/natjich
 **核对脚本是否一致（下载临时对照文件，不重启 WG）：**
 
 ```bash
-( CANDIDATE=$(mktemp) || exit 1
-trap 'rm -f -- "$CANDIDATE"' EXIT
-curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/nat.sh' -o "$CANDIDATE" && sha256sum /root/nat.sh "$CANDIDATE"
-)
+( CANDIDATE=$(mktemp) || exit 1; trap 'rm -f -- "$CANDIDATE"' EXIT; curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/nat.sh' -o "$CANDIDATE" && sha256sum /root/nat.sh "$CANDIDATE"; )
 ```
 
-下载成功后两行 SHA256 一样，表示服务器脚本与当前下载文件一致，无需为此重新初始化。下载失败则无法比较，不能把失败的空输出当成“已是最新版”。不同则先备份并确认来源及改动。**仅更新管理脚本文件，不等于执行 `init`，也不会自动为旧 Peer 启用探测**。如果目的是给既有 Peer 补上探测，请使用[WG-NAT 部署与管理](#wg-nat)的 `probe-status` / `probe-enable`，不要为此运行会影响所有 WG Peer 的 `init` 或 `add`。
+这个比较只核对 `nat.sh` 文件。两行 SHA256 相同表示文件一致，是否已接管要看 `jieshu-wg status wg-exit` 和恢复定时器。
 
-**旧 NAT 机升级前先备份：** 在 NAT 出口机执行以下命令（备份包含 WG 私钥，切勿公开上传），然后安排维护窗口：
+**已有 NAT 机常规升级。** 适用于已有项目配置与 `wg-exit.env` 的默认 `wg-exit`。先备份，再在原接口上接管，最后刷新 NAT 防火墙和管理入口。当前 Peer 清单会保留。已确认废弃的记录可在升级后单独在线删除。
 
 ```bash
-umask 077
-mkdir -p /root/wg-backups
-BACKUP_TS=$(date +%Y%m%d-%H%M%S)
-tar -C /etc -czf "/root/wg-backups/wireguard-${BACKUP_TS}.tar.gz" wireguard
-iptables-save > "/root/wg-backups/iptables-${BACKUP_TS}.rules"
+( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ -s /etc/wireguard/wg-exit.conf && -s /etc/wireguard/wg-exit.env ]] || { echo '未找到现有 wg-exit 配置或状态文件，请核对环境' >&2; exit 1; }; umask 077; install -d -m 700 /root/wg-backups; B=$(mktemp -d /root/wg-backups/nat.XXXXXX); printf '备份目录：%s\n' "$B"; tar -C /etc -czf "$B/nat.tgz" wireguard systemd/system; for F in /root/nat.sh /usr/local/sbin/jieshu-wg /usr/local/sbin/wg_exit_firewall.sh /usr/local/sbin/vr_wg_peer_probe.sh; do if [[ -e "$F" ]]; then cp -a --parents -- "$F" "$B"; fi; done; iptables-save > "$B/iptables.rules"; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 iputils-ping; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/nat.sh'; bash -n "$D/nat.sh"; python3 "$D/wg-reconcile.py" install; if [[ ! -f /etc/wireguard/wg-exit.jieshu/state.json ]]; then jieshu-wg migrate wg-exit exit --observe; jieshu-wg migrate wg-exit exit; fi; install -m 700 "$D/nat.sh" /root/nat.sh; bash /root/nat.sh init; jieshu-wg status wg-exit )
 ```
 
-共享出口常规升级按[在线迁移步骤](docs/wg-nat-recovery.md)操作。以下为旧模式重初始化命令，可能造成共用出口所有 Peer 短暂中断。
+**清理遗留 Peer。** 先核对名称、公钥、`/32` 和正常 Peer 的握手。下例仅在确认 `ceshi2` 确为废弃记录后执行。删除后复核正常 Peer 与实际出口，确认没有其他依赖，再用编辑器精确删除先前添加的临时 hosts 行。
+
 ```bash
-curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/nat.sh' -o /root/nat.sh && chmod 700 /root/nat.sh && bash /root/nat.sh init
+jieshu-wg status wg-exit
+wg show wg-exit allowed-ips
+bash /root/nat.sh del ceshi2
+```
+
+也可以在尚未接管、已完成备份且装好助手时，使用 `jieshu-wg migrate wg-exit exit --drop ceshi2`，将退役与接管一起执行。
+
+**回滚。** 在对应主机先导出数值端点回滚配置。文件位于 `/etc/wireguard/接口名.jieshu/rollback.conf`，含密钥。导出时提示没有已认证 Endpoint 的 Peer，需要先人工核对拨号地址。确认要回滚后再启用维护模式并停用对应协调定时器，按[迁移与回滚说明](docs/wg-nat-recovery.md#遗留-peer-与回滚)恢复已核验的配置、helper 和 unit。操作期间保留 fail-closed，复核当前配额与流量状态再恢复业务。
+
+```bash
+jieshu-wg legacy-config wg-exit
+jieshu-wg legacy-config wg-nat
 ```
 
 </details>
@@ -1519,585 +1499,10 @@ curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/nat.sh'
 <details>
 <summary>6.7 安装 VLESS 滥用审计命令（首次执行一次）</summary>
 
-在 VLESS VPS 以 root 整段执行，需要 Python 3.9+、Asia/Shanghai 时区数据、journalctl 和 ss。只安装独立命令 `/usr/local/sbin/vless-abuse`，不修改节点、配额、WG、限速或防火墙，也不启用访问日志。
+在 VLESS VPS 以 root 复制执行以下一行。命令内嵌审计程序，需要 Python 3.9+、Asia/Shanghai 时区数据、journalctl 和 ss。它只安装独立命令 `/usr/local/sbin/vless-abuse`，节点、配额、WG、限速、防火墙和访问日志沿用当前设置。
 
 ```bash
-(
-set -euo pipefail
-(( EUID == 0 )) || { echo "请用 root 执行"; exit 1; }
-DEST=/usr/local/sbin/vless-abuse
-if [[ -e "$DEST" || -L "$DEST" ]]; then
-    [[ -f "$DEST" && ! -L "$DEST" ]] && grep -Fxq '# jieshu-readme-vless-abuse-v1' "$DEST" || {
-        echo "目标路径已有其他文件，停止安装：$DEST"; exit 1;
-    }
-fi
-AUDIT_TMP=$(mktemp)
-trap 'rm -f -- "$AUDIT_TMP"' EXIT
-cat >"$AUDIT_TMP" <<'JIESHU_ABUSE_PY'
-#!/usr/bin/env python3
-# jieshu-readme-vless-abuse-v1
-import os, sys, glob, re, json, time, ipaddress, subprocess, resource
-from datetime import datetime
-from collections import Counter, defaultdict, deque
-from itertools import combinations
-from zoneinfo import ZoneInfo
-
-P=os.environ.get('PORT','')
-D=os.environ.get('DAYS','')
-if not (P.isdecimal() and D.isdecimal() and 1<=int(P)<=65535 and 0<=int(D)<=90):
-    sys.exit('参数错误：PORT=1..65535，DAYS=0..90')
-PORT=int(P)
-DAYS=int(D)
-CN=ZoneInfo('Asia/Shanghai')
-MAX_MB=384
-
-def safe(x,limit=125):
-    return ''.join(c if c.isprintable() and c not in '\x1b\x7f' else '?' for c in str(x))[:limit]
-
-def stamp(ts):
-    return datetime.fromtimestamp(ts,CN).strftime('%Y-%m-%d %H:%M:%S')
-
-def day(ts):
-    return datetime.fromtimestamp(ts,CN).strftime('%Y-%m-%d')
-
-def net(ip):
-    a=ipaddress.ip_address(ip)
-    prefix=24 if a.version==4 else 64
-    return str(ipaddress.ip_network(f'{ip}/{prefix}',strict=False))
-
-def peerip(raw):
-    raw=re.sub(r'^(tcp|udp):','',raw,flags=re.I)
-    if raw.startswith('['):
-        h=raw[1:].split(']',1)[0]
-    else:
-        h=raw.rsplit(':',1)[0]
-    h=h.split('%',1)[0]
-    addr=ipaddress.ip_address(h)
-    return str(addr.ipv4_mapped or addr) if addr.version==6 else str(addr)
-
-def target(raw):
-    host,port=raw.rsplit(':',1)
-    port=int(port)
-    if not 1<=port<=65535:
-        raise ValueError('invalid port')
-    host=host.strip('[]').lower().rstrip('.')
-    if not host:
-        raise ValueError('missing host')
-    try:
-        h=ipaddress.ip_address(host)
-        return str(h),port,True
-    except ValueError:
-        return host,port,False
-
-def make_stat():
-    return {
-        'count':0,'tcp':0,'udp':0,'first':None,'last':None,
-        'days':Counter(),'day_spans':{},
-        'mins':Counter(),'hours':Counter(),
-        'targets':Counter(),'domains':Counter(),'ports':Counter(),
-        'hostset':set(),'iphosts':set(),'portset':set(),
-        'hostports':defaultdict(set),
-        'smtp':0,'dns':0,'p2p':0,'tracker':0,'remote':0,
-        'remotehosts':set(),'nonglobal':Counter(),'denied':0
-    }
-
-matches=[]
-for f in glob.glob('/var/lib/vless-reality/temp/*.env'):
-    try:
-        with open(f,encoding='utf-8',errors='replace') as h:
-            if any(line.strip()==f'PORT={PORT}' for line in h):
-                matches.append(f)
-    except OSError:
-        pass
-
-if len(matches)!=1:
-    sys.exit(f'端口{PORT}对应节点数量={len(matches)}，应为1，请运行vless_audit.sh检查')
-
-meta=matches[0]
-tag=os.path.basename(meta)[:-4]
-if not re.fullmatch(r'vless-temp-[A-Za-z0-9._-]+',tag):
-    sys.exit('节点名称不合法')
-
-unit=tag+'.service'
-meta_values={}
-
-with open(meta,encoding='utf-8',errors='replace') as f:
-    for line in f:
-        if '=' in line:
-            k,v=line.strip().split('=',1)
-            if k in ('CREATE_EPOCH','EXPIRE_EPOCH','IP_LIMIT','LANDING','IP_VERSION'):
-                meta_values[k]=v
-
-now=time.time()
-created=meta_values.get('CREATE_EPOCH','')
-if not created.isdecimal() or int(created)<=0:
-    sys.exit('节点创建时间缺失或异常')
-
-start=max(now-DAYS*86400,int(created)) if DAYS else int(created)
-if start>now:
-    sys.exit('节点创建时间在未来')
-
-try:
-    with open('/usr/local/etc/xray/'+tag+'.json',encoding='utf-8') as f:
-        xcfg=json.load(f)
-    access=xcfg.get('log',{}).get('access','默认控制台')
-except (OSError,ValueError,TypeError,AttributeError):
-    access='无法检查'
-
-pat=re.compile(r'\bfrom\s+(\S+)\s+(accepted|rejected)\s+(?:(tcp|udp):)?(\S+)?',re.I)
-
-S=defaultdict(make_stat)
-top_domains=Counter()
-top_ports=Counter()
-top_targets=Counter()
-minute_ips=defaultdict(set)
-hour_ips=defaultdict(set)
-day_ips=defaultdict(set)
-hour_dst_ips=defaultdict(set)
-hour_dst_ports=defaultdict(set)
-near_pairs=Counter()
-near_seen={}
-recent=deque()
-recent_count=Counter()
-
-accepted=rejected=bad=unmatched=bad_json=0
-first_event=last_event=None
-reversed_clock=0
-recent_time=-1
-scanned=0
-examples=[]
-
-proc=subprocess.Popen(
-    ['journalctl','-q','-u',unit,
-     '--since=@'+str(int(start)),
-     '--until=@'+str(int(now)),
-     '-o','json','--no-pager'],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    text=True,
-    errors='replace',
-    env=dict(os.environ,TZ='Asia/Shanghai')
-)
-
-try:
-    for raw in proc.stdout:
-        scanned+=1
-
-        if scanned%8192==0 and resource.getrusage(resource.RUSAGE_SELF).ru_maxrss>MAX_MB*1024:
-            proc.kill()
-            sys.exit(f'扫描到{scanned}行，超过{MAX_MB}MiB内存保护阈值，本次结果不完整，请缩小DAYS')
-
-        try:
-            ob=json.loads(raw)
-            msg=ob.get('MESSAGE','')
-            if not isinstance(msg,str):
-                raise ValueError()
-            ts=int(ob['__REALTIME_TIMESTAMP'])/1000000
-        except (ValueError,TypeError,KeyError):
-            bad_json+=1
-            continue
-
-        m=pat.search(msg)
-        if not m:
-            if ' accepted ' in msg or ' rejected ' in msg:
-                unmatched+=1
-                if len(examples)<3:
-                    examples.append(safe(msg,170))
-            continue
-
-        try:
-            ip=peerip(m.group(1))
-        except (ValueError,IndexError):
-            bad+=1
-            continue
-
-        if m.group(2).lower()=='rejected':
-            rejected+=1
-            S[ip]['denied']+=1
-            continue
-
-        if not m.group(3) or not m.group(4):
-            bad+=1
-            continue
-
-        try:
-            host,dp,is_ip=target(m.group(4))
-        except (ValueError,IndexError):
-            bad+=1
-            continue
-
-        proto=m.group(3).lower()
-        accepted+=1
-        first_event=ts if first_event is None else min(first_event,ts)
-        last_event=ts if last_event is None else max(last_event,ts)
-
-        dy=day(ts)
-        minute=int(ts//60)
-        hour=int(ts//3600)
-
-        s=S[ip]
-        s['count']+=1
-        s[proto]+=1
-        s['first']=ts if s['first'] is None else min(s['first'],ts)
-        s['last']=ts if s['last'] is None else max(s['last'],ts)
-        s['days'][dy]+=1
-        s['mins'][minute]+=1
-        s['hours'][hour]+=1
-
-        if dy not in s['day_spans']:
-            s['day_spans'][dy]=[ts,ts]
-        else:
-            s['day_spans'][dy][0]=min(s['day_spans'][dy][0],ts)
-            s['day_spans'][dy][1]=max(s['day_spans'][dy][1],ts)
-
-        ep=f'{proto}:{host}:{dp}'
-        pp=f'{proto}/{dp}'
-        s['targets'][ep]+=1
-        s['ports'][pp]+=1
-        s['hostset'].add(host)
-        s['portset'].add(dp)
-
-        top_targets[ep]+=1
-        top_ports[pp]+=1
-
-        if is_ip:
-            s['iphosts'].add(host)
-            s['hostports'][host].add(dp)
-            hour_dst_ips[(ip,hour)].add(host)
-            if not ipaddress.ip_address(host).is_global:
-                s['nonglobal'][host]+=1
-        else:
-            s['domains'][host]+=1
-            top_domains[host]+=1
-
-        hour_dst_ports[(ip,hour)].add(dp)
-
-        if proto=='tcp' and dp in (25,465,587,2525):
-            s['smtp']+=1
-        if dp in (53,853):
-            s['dns']+=1
-        if 6881<=dp<=6999 or dp in (51413,6969):
-            s['p2p']+=1
-        if re.search(r'(^|[.\-])(tracker|bittorrent|torrent|dht|announce)([.\-]|$)',host):
-            s['tracker']+=1
-
-        if proto=='tcp' and dp in (21,22,23,445,3389,5900,2375,6379,11211,27017):
-            s['remote']+=1
-            if is_ip:
-                s['remotehosts'].add(host)
-
-        minute_ips[minute].add(ip)
-        hour_ips[hour].add(ip)
-        day_ips[dy].add(ip)
-
-        if ts<recent_time:
-            reversed_clock+=1
-            recent.clear()
-            recent_count.clear()
-
-        recent_time=ts
-
-        while recent and recent[0][0]<ts-10:
-            _,old=recent.popleft()
-            recent_count[old]-=1
-            if recent_count[old]==0:
-                del recent_count[old]
-
-        for other in recent_count:
-            if other!=ip:
-                pair=tuple(sorted((ip,other)))
-                if near_seen.get(pair)!=minute:
-                    near_pairs[pair]+=1
-                    near_seen[pair]=minute
-
-        recent.append((ts,ip))
-        recent_count[ip]+=1
-
-finally:
-    proc.stdout.close()
-    err=proc.stderr.read().strip()
-    rc=proc.wait()
-
-if rc:
-    sys.exit('Journal读取失败：'+safe(err,350))
-
-pair_mins=Counter()
-pair_days=defaultdict(set)
-pair_span={}
-crowded=[]
-overlap_mins=Counter()
-
-for minute,ips in minute_ips.items():
-    if len(ips)<2:
-        continue
-
-    for ip in ips:
-        overlap_mins[ip]+=1
-
-    if len(ips)>128:
-        crowded.append((minute,len(ips),tuple(sorted(ips))))
-        continue
-
-    for pair in combinations(sorted(ips),2):
-        pair_mins[pair]+=1
-        pair_days[pair].add(day(minute*60))
-        if pair not in pair_span:
-            pair_span[pair]=[minute,minute]
-        else:
-            pair_span[pair][0]=min(pair_span[pair][0],minute)
-            pair_span[pair][1]=max(pair_span[pair][1],minute)
-
-rank=sorted(S,key=lambda ip:(-S[ip]['count'],-S[ip]['denied'],ip))
-
-print('\n'+'='*72)
-print(f'VLESS 滥用与共享深度审计 | 端口 {PORT}')
-print('='*72)
-print('节点:',unit)
-print('类型:',meta_values.get('LANDING','普通/未标注'))
-print('IP_LIMIT:',meta_values.get('IP_LIMIT','未知'))
-print('查询范围:', '节点创建以来' if DAYS==0 else str(DAYS)+'天')
-print('开始:',stamp(start))
-print('结束:',stamp(now))
-print('实际最早记录:',stamp(first_event) if first_event else '无')
-print('实际最近记录:',stamp(last_event) if last_event else '无')
-print('访问日志配置:',access)
-print('成功代理连接:',format(accepted,','))
-print('拒绝记录:',format(rejected,','))
-print('不同来源IP:',len(S))
-print('解析失败:',bad,'JSON异常:',bad_json,'其他格式:',unmatched)
-print('日志时间倒退:',reversed_clock)
-
-if examples:
-    print('未识别日志样例:')
-    for x in examples:
-        print(' ',x)
-
-if access=='none':
-    print('警告：Xray访问日志被禁用')
-
-if not accepted:
-    print('警告：无成功代理记录，不代表无人使用')
-
-print('\n【1/9 全部来源IP与访问详情】')
-
-for i,ip in enumerate(rank,1):
-    s=S[ip]
-    peak=max(s['mins'].values(),default=0)
-    flags=[]
-
-    if s['smtp']:
-        flags.append('SMTP='+str(s['smtp']))
-    if s['p2p'] or s['tracker']:
-        flags.append('P2P线索='+str(s['p2p']+s['tracker']))
-    if len(s['remotehosts'])>=20 and s['remote']>=40:
-        flags.append('远程端口大量多目标')
-    if any(len(hour_dst_ips[(ip,h)])>=40 and len(hour_dst_ports[(ip,h)])>=12 for h in s['hours']):
-        flags.append('疑似端口/主机扫描')
-    if s['dns']>=500:
-        flags.append('高频DNS='+str(s['dns']))
-    if s['nonglobal']:
-        flags.append('非公网目标='+str(sum(s['nonglobal'].values())))
-    if any(len(v)>15 for v in s['hostports'].values()):
-        flags.append('同目标IP多端口')
-    if peak>=120:
-        flags.append('高频连接='+str(peak)+'/分钟')
-    if overlap_mins[ip]>=3:
-        flags.append('多IP同分钟='+str(overlap_mins[ip]))
-
-    print('\n'+'-'*72)
-    print(f'{i}. {ip}')
-    print('连接:',format(s['count'],','),'TCP:',format(s['tcp'],','),'UDP:',format(s['udp'],','))
-    print('拒绝:',s['denied'])
-    print('活跃:',len(s['days']),'天',len(s['mins']),'分钟')
-    print('首次:',stamp(s['first']) if s['first'] else '-')
-    print('最近:',stamp(s['last']) if s['last'] else '-')
-    print('独立目标:',len(s['hostset']))
-    print('独立目标IP:',len(s['iphosts']))
-    print('目标端口种类:',len(s['portset']))
-    print('峰值:',peak,'次/分钟')
-    print('风险标记:','；'.join(flags) if flags else '未触发阈值，不代表没有风险')
-
-    if s['nonglobal']:
-        print('\n  非公网目标TOP10:')
-        for pos,(host,num) in enumerate(s['nonglobal'].most_common(10),1):
-            print(f'    {pos:2}. {safe(host,100)}  ({num:,}次)')
-
-    multis=sorted(((len(v),k) for k,v in s['hostports'].items() if len(v)>=10),reverse=True)
-    if multis:
-        print('\n  同一目标IP多端口TOP10:')
-        for pos,(cnt,host) in enumerate(multis[:10],1):
-            print(f'    {pos:2}. {safe(host,100)}  ({cnt:,}个端口)')
-
-    print('\n  访问目标TOP15（每个目标独立一行）:')
-    for pos,(host,num) in enumerate(s['targets'].most_common(15),1):
-        print(f'    {pos:2}. {safe(host,105)}  ({num:,}次)')
-    rest=len(s['targets'])-15
-    if rest>0:
-        print(f'    其余{rest:,}种目标未展开，已全部计入统计')
-
-if not rank:
-    print('暂无成功代理连接记录')
-
-print('\n【2/9 多IP共享嫌疑分析】')
-print('不同IP出现的分钟:',sum(len(x)>=2 for x in minute_ips.values()))
-print('不同IP出现的小时:',sum(len(x)>=2 for x in hour_ips.values()))
-
-print('\n10秒以内不同来源IP建立连接的组合:')
-for pair,k in near_pairs.most_common():
-    cross=net(pair[0])!=net(pair[1])
-    print(pair[0],'+',pair[1])
-    print('  重叠分钟:',k)
-    print('  网段:', '不同网段' if cross else '相同网段')
-if not near_pairs:
-    print('无')
-
-print('\n同一分钟不同来源IP累计重叠:')
-for pair,k in pair_mins.most_common():
-    lo,hi=pair_span[pair]
-    cross=net(pair[0])!=net(pair[1])
-    print('\n',pair[0],'+',pair[1])
-    print('  重叠:',k,'分钟')
-    print('  跨越:',len(pair_days[pair]),'天')
-    print('  首次:',stamp(lo*60))
-    print('  最近:',stamp(hi*60))
-    print('  网段:', '不同网段' if cross else '相同网段')
-    if k>=3 and len(pair_days[pair])>=2 and cross:
-        print('  标记:优先核对共享')
-if not pair_mins:
-    print('无')
-
-if crowded:
-    print('\n超过128个IP的分钟（跳过两两组合，保留全部IP）:')
-    for m,k,ips in sorted(crowded,reverse=True):
-        print(stamp(m*60),k,'个')
-        for ip in ips:
-            print(' ',ip)
-
-print('\n同一分钟最多不同IP:',max((len(x) for x in minute_ips.values()),default=0))
-print('\n多IP同分钟TOP30:')
-shown=0
-for m,ips in sorted(minute_ips.items(),key=lambda x:(-len(x[1]),-x[0])):
-    if len(ips)<2:
-        break
-    print(stamp(m*60),'|',len(ips),'个来源IP')
-    for ip in sorted(ips):
-        print(' ',ip)
-    shown+=1
-    if shown>=30:
-        break
-
-print('\n【3/9 每日来源IP与活动时段】')
-for dy in sorted(day_ips):
-    print('\n',dy,'|',len(day_ips[dy]),'个来源IP')
-    for ip in sorted(day_ips[dy],key=lambda x:(-S[x]['days'][dy],x)):
-        a,b=S[ip]['day_spans'][dy]
-        print(' ',ip)
-        print('   连接:',format(S[ip]['days'][dy],','))
-        print('   首次:',stamp(a)[11:],'最近:',stamp(b)[11:])
-
-print('\n【4/9 常见滥用用途与异常端口】')
-kinds=[
-    ('SMTP发信端口25/465/587/2525','smtp'),
-    ('P2P常见端口','p2p'),
-    ('Tracker/DHT域名特征','tracker'),
-    ('DNS端口53/853','dns'),
-    ('远程登录与数据库端口','remote')
-]
-for title,kind in kinds:
-    print('\n',title)
-    found=False
-    for ip in rank:
-        if S[ip][kind]:
-            found=True
-            print(' ',ip,':',S[ip][kind],'次')
-            print('  该来源IP目的端口TOP15:')
-            for pos,(pp,num) in enumerate(S[ip]['ports'].most_common(15),1):
-                print(f'    {pos:2}. {pp}  ({num:,}次)')
-    if not found:
-        print(' 无')
-
-print('\n每个IP的目标离散度:')
-for ip in rank:
-    hs=[(len(hour_dst_ips[(ip,h)]),len(hour_dst_ports[(ip,h)]),h) for h in S[ip]['hours']]
-    a,b,h=max(hs,default=(0,0,0))
-    c,e,q=max(hs,key=lambda x:x[1],default=(0,0,0))
-    print(ip)
-    print('  单小时最多不同目标IP:',a)
-    print('  当时不同目标端口:',b)
-    print('  单小时最多不同目标端口:',e)
-
-print('\n【5/9 全局访问排行TOP30】')
-for name,c in [('域名',top_domains),('目标',top_targets)]:
-    print('\n',name,'| 总种类:',len(c))
-    for pos,(k,v) in enumerate(c.most_common(30),1):
-        print(f'  {pos:2}. {safe(k,110)}  ({v:,}次)')
-
-print('\n【6/9 每个来源IP连接峰值TOP3】')
-for ip in rank:
-    s=S[ip]
-    print('\n',ip,'| 活跃:',len(s['days']),'天')
-    for m,v in s['mins'].most_common(3):
-        print('  ',stamp(m*60),f'{v:,}次/分钟')
-
-print('\n【7/9 当前ESTABLISHED TCP连接】')
-try:
-    r=subprocess.run(
-        ['ss','-Htn','state','established',f'( sport = :{PORT} )'],
-        capture_output=True,text=True,errors='replace',timeout=8
-    )
-    if r.returncode:
-        print('ss查询失败:',safe(r.stderr,170))
-    else:
-        peers=Counter()
-        invalid=0
-        for line in r.stdout.splitlines():
-            try:
-                peers[peerip(line.split()[-1])]+=1
-            except (ValueError,IndexError):
-                invalid+=1
-        for ip,k in peers.most_common():
-            print(' ',ip,k,'条')
-        print('当前不同来源IP:',len(peers))
-        print('当前已建立TCP连接:',sum(peers.values()))
-        print('无法解析:',invalid)
-        if len(peers)>=2:
-            print('注意：当前多个IP有TCP连接，不等于证明多人共享')
-except (OSError,subprocess.TimeoutExpired) as e:
-    print('ss查询不可用:',safe(e))
-
-print('\n【8/9 目标协议/端口统计（独立板块）】')
-print('\n全局目标协议/端口TOP30：')
-for pos,(pp,num) in enumerate(top_ports.most_common(30),1):
-    print(f'  {pos:2}. {pp}  ({num:,}次)')
-if not top_ports:
-    print('  暂无可统计记录')
-for ip in rank:
-    print(f'\n来源IP：{ip}')
-    print('  目标协议/端口（全部逐行）：')
-    for pos,(pp,num) in enumerate(S[ip]['ports'].most_common(),1):
-        print(f'    {pos:2}. {pp}  ({num:,}次)')
-    if not S[ip]['ports']:
-        print('    无成功代理连接的目标端口记录')
-
-print('\n【9/9 统计边界与只读说明】')
-print('全部可解析来源IP和连接均已参加统计。')
-print('TOP访问目标仅限制展示条数，不限制统计范围。')
-print('10秒内连接不等于真正同时在线。')
-print('连接次数不等于流量大小或网页打开次数。')
-print('SMTP、P2P、扫描指标只是风险线索，不能直接证明滥用。')
-print('普通443端口也可能承载P2P流量。')
-print('无法恢复未保留的历史日志。')
-print('防火墙提前拦截的连接可能不产生Xray访问记录。')
-print('本命令不修改节点、配额、WG、限速、防火墙或服务。')
-print('\n审计完成。')
-JIESHU_ABUSE_PY
-python3 -B - "$AUDIT_TMP" <<'JIESHU_ABUSE_CHECK'
-import ast, pathlib, sys
-ast.parse(pathlib.Path(sys.argv[1]).read_text())
-JIESHU_ABUSE_CHECK
-install -m 0755 "$AUDIT_TMP" "$DEST"
-echo "已安装 vless-abuse；查询：PORT=40000 DAYS=7 vless-abuse"
-)
+( set -euo pipefail; (( EUID == 0 )) || { echo "请用 root 执行"; exit 1; }; DEST=/usr/local/sbin/vless-abuse; if [[ -e "$DEST" || -L "$DEST" ]]; then [[ -f "$DEST" && ! -L "$DEST" ]] && grep -Fxq '# jieshu-readme-vless-abuse-v1' "$DEST" || { echo "目标路径已有其他文件，停止安装：$DEST"; exit 1; }; fi; AUDIT_TMP=$(mktemp); trap 'rm -f -- "$AUDIT_TMP"' EXIT; cat >"$AUDIT_TMP" <<< $'#!/usr/bin/env python3\n# jieshu-readme-vless-abuse-v1\nimport os, sys, glob, re, json, time, ipaddress, subprocess, resource\nfrom datetime import datetime\nfrom collections import Counter, defaultdict, deque\nfrom itertools import combinations\nfrom zoneinfo import ZoneInfo\n\nP=os.environ.get(\'PORT\',\'\')\nD=os.environ.get(\'DAYS\',\'\')\nif not (P.isdecimal() and D.isdecimal() and 1<=int(P)<=65535 and 0<=int(D)<=90):\n    sys.exit(\'参数错误：PORT=1..65535，DAYS=0..90\')\nPORT=int(P)\nDAYS=int(D)\nCN=ZoneInfo(\'Asia/Shanghai\')\nMAX_MB=384\n\ndef safe(x,limit=125):\n    return \'\'.join(c if c.isprintable() and c not in \'\\x1b\\x7f\' else \'?\' for c in str(x))[:limit]\n\ndef stamp(ts):\n    return datetime.fromtimestamp(ts,CN).strftime(\'%Y-%m-%d %H:%M:%S\')\n\ndef day(ts):\n    return datetime.fromtimestamp(ts,CN).strftime(\'%Y-%m-%d\')\n\ndef net(ip):\n    a=ipaddress.ip_address(ip)\n    prefix=24 if a.version==4 else 64\n    return str(ipaddress.ip_network(f\'{ip}/{prefix}\',strict=False))\n\ndef peerip(raw):\n    raw=re.sub(r\'^(tcp|udp):\',\'\',raw,flags=re.I)\n    if raw.startswith(\'[\'):\n        h=raw[1:].split(\']\',1)[0]\n    else:\n        h=raw.rsplit(\':\',1)[0]\n    h=h.split(\'%\',1)[0]\n    addr=ipaddress.ip_address(h)\n    return str(addr.ipv4_mapped or addr) if addr.version==6 else str(addr)\n\ndef target(raw):\n    host,port=raw.rsplit(\':\',1)\n    port=int(port)\n    if not 1<=port<=65535:\n        raise ValueError(\'invalid port\')\n    host=host.strip(\'[]\').lower().rstrip(\'.\')\n    if not host:\n        raise ValueError(\'missing host\')\n    try:\n        h=ipaddress.ip_address(host)\n        return str(h),port,True\n    except ValueError:\n        return host,port,False\n\ndef make_stat():\n    return {\n        \'count\':0,\'tcp\':0,\'udp\':0,\'first\':None,\'last\':None,\n        \'days\':Counter(),\'day_spans\':{},\n        \'mins\':Counter(),\'hours\':Counter(),\n        \'targets\':Counter(),\'domains\':Counter(),\'ports\':Counter(),\n        \'hostset\':set(),\'iphosts\':set(),\'portset\':set(),\n        \'hostports\':defaultdict(set),\n        \'smtp\':0,\'dns\':0,\'p2p\':0,\'tracker\':0,\'remote\':0,\n        \'remotehosts\':set(),\'nonglobal\':Counter(),\'denied\':0\n    }\n\nmatches=[]\nfor f in glob.glob(\'/var/lib/vless-reality/temp/*.env\'):\n    try:\n        with open(f,encoding=\'utf-8\',errors=\'replace\') as h:\n            if any(line.strip()==f\'PORT={PORT}\' for line in h):\n                matches.append(f)\n    except OSError:\n        pass\n\nif len(matches)!=1:\n    sys.exit(f\'端口{PORT}对应节点数量={len(matches)}，应为1，请运行vless_audit.sh检查\')\n\nmeta=matches[0]\ntag=os.path.basename(meta)[:-4]\nif not re.fullmatch(r\'vless-temp-[A-Za-z0-9._-]+\',tag):\n    sys.exit(\'节点名称不合法\')\n\nunit=tag+\'.service\'\nmeta_values={}\n\nwith open(meta,encoding=\'utf-8\',errors=\'replace\') as f:\n    for line in f:\n        if \'=\' in line:\n            k,v=line.strip().split(\'=\',1)\n            if k in (\'CREATE_EPOCH\',\'EXPIRE_EPOCH\',\'IP_LIMIT\',\'LANDING\',\'IP_VERSION\'):\n                meta_values[k]=v\n\nnow=time.time()\ncreated=meta_values.get(\'CREATE_EPOCH\',\'\')\nif not created.isdecimal() or int(created)<=0:\n    sys.exit(\'节点创建时间缺失或异常\')\n\nstart=max(now-DAYS*86400,int(created)) if DAYS else int(created)\nif start>now:\n    sys.exit(\'节点创建时间在未来\')\n\ntry:\n    with open(\'/usr/local/etc/xray/\'+tag+\'.json\',encoding=\'utf-8\') as f:\n        xcfg=json.load(f)\n    access=xcfg.get(\'log\',{}).get(\'access\',\'默认控制台\')\nexcept (OSError,ValueError,TypeError,AttributeError):\n    access=\'无法检查\'\n\npat=re.compile(r\'\\bfrom\\s+(\\S+)\\s+(accepted|rejected)\\s+(?:(tcp|udp):)?(\\S+)?\',re.I)\n\nS=defaultdict(make_stat)\ntop_domains=Counter()\ntop_ports=Counter()\ntop_targets=Counter()\nminute_ips=defaultdict(set)\nhour_ips=defaultdict(set)\nday_ips=defaultdict(set)\nhour_dst_ips=defaultdict(set)\nhour_dst_ports=defaultdict(set)\nnear_pairs=Counter()\nnear_seen={}\nrecent=deque()\nrecent_count=Counter()\n\naccepted=rejected=bad=unmatched=bad_json=0\nfirst_event=last_event=None\nreversed_clock=0\nrecent_time=-1\nscanned=0\nexamples=[]\n\nproc=subprocess.Popen(\n    [\'journalctl\',\'-q\',\'-u\',unit,\n     \'--since=@\'+str(int(start)),\n     \'--until=@\'+str(int(now)),\n     \'-o\',\'json\',\'--no-pager\'],\n    stdout=subprocess.PIPE,\n    stderr=subprocess.PIPE,\n    text=True,\n    errors=\'replace\',\n    env=dict(os.environ,TZ=\'Asia/Shanghai\')\n)\n\ntry:\n    for raw in proc.stdout:\n        scanned+=1\n\n        if scanned%8192==0 and resource.getrusage(resource.RUSAGE_SELF).ru_maxrss>MAX_MB*1024:\n            proc.kill()\n            sys.exit(f\'扫描到{scanned}行，超过{MAX_MB}MiB内存保护阈值，本次结果不完整，请缩小DAYS\')\n\n        try:\n            ob=json.loads(raw)\n            msg=ob.get(\'MESSAGE\',\'\')\n            if not isinstance(msg,str):\n                raise ValueError()\n            ts=int(ob[\'__REALTIME_TIMESTAMP\'])/1000000\n        except (ValueError,TypeError,KeyError):\n            bad_json+=1\n            continue\n\n        m=pat.search(msg)\n        if not m:\n            if \' accepted \' in msg or \' rejected \' in msg:\n                unmatched+=1\n                if len(examples)<3:\n                    examples.append(safe(msg,170))\n            continue\n\n        try:\n            ip=peerip(m.group(1))\n        except (ValueError,IndexError):\n            bad+=1\n            continue\n\n        if m.group(2).lower()==\'rejected\':\n            rejected+=1\n            S[ip][\'denied\']+=1\n            continue\n\n        if not m.group(3) or not m.group(4):\n            bad+=1\n            continue\n\n        try:\n            host,dp,is_ip=target(m.group(4))\n        except (ValueError,IndexError):\n            bad+=1\n            continue\n\n        proto=m.group(3).lower()\n        accepted+=1\n        first_event=ts if first_event is None else min(first_event,ts)\n        last_event=ts if last_event is None else max(last_event,ts)\n\n        dy=day(ts)\n        minute=int(ts//60)\n        hour=int(ts//3600)\n\n        s=S[ip]\n        s[\'count\']+=1\n        s[proto]+=1\n        s[\'first\']=ts if s[\'first\'] is None else min(s[\'first\'],ts)\n        s[\'last\']=ts if s[\'last\'] is None else max(s[\'last\'],ts)\n        s[\'days\'][dy]+=1\n        s[\'mins\'][minute]+=1\n        s[\'hours\'][hour]+=1\n\n        if dy not in s[\'day_spans\']:\n            s[\'day_spans\'][dy]=[ts,ts]\n        else:\n            s[\'day_spans\'][dy][0]=min(s[\'day_spans\'][dy][0],ts)\n            s[\'day_spans\'][dy][1]=max(s[\'day_spans\'][dy][1],ts)\n\n        ep=f\'{proto}:{host}:{dp}\'\n        pp=f\'{proto}/{dp}\'\n        s[\'targets\'][ep]+=1\n        s[\'ports\'][pp]+=1\n        s[\'hostset\'].add(host)\n        s[\'portset\'].add(dp)\n\n        top_targets[ep]+=1\n        top_ports[pp]+=1\n\n        if is_ip:\n            s[\'iphosts\'].add(host)\n            s[\'hostports\'][host].add(dp)\n            hour_dst_ips[(ip,hour)].add(host)\n            if not ipaddress.ip_address(host).is_global:\n                s[\'nonglobal\'][host]+=1\n        else:\n            s[\'domains\'][host]+=1\n            top_domains[host]+=1\n\n        hour_dst_ports[(ip,hour)].add(dp)\n\n        if proto==\'tcp\' and dp in (25,465,587,2525):\n            s[\'smtp\']+=1\n        if dp in (53,853):\n            s[\'dns\']+=1\n        if 6881<=dp<=6999 or dp in (51413,6969):\n            s[\'p2p\']+=1\n        if re.search(r\'(^|[.\\-])(tracker|bittorrent|torrent|dht|announce)([.\\-]|$)\',host):\n            s[\'tracker\']+=1\n\n        if proto==\'tcp\' and dp in (21,22,23,445,3389,5900,2375,6379,11211,27017):\n            s[\'remote\']+=1\n            if is_ip:\n                s[\'remotehosts\'].add(host)\n\n        minute_ips[minute].add(ip)\n        hour_ips[hour].add(ip)\n        day_ips[dy].add(ip)\n\n        if ts<recent_time:\n            reversed_clock+=1\n            recent.clear()\n            recent_count.clear()\n\n        recent_time=ts\n\n        while recent and recent[0][0]<ts-10:\n            _,old=recent.popleft()\n            recent_count[old]-=1\n            if recent_count[old]==0:\n                del recent_count[old]\n\n        for other in recent_count:\n            if other!=ip:\n                pair=tuple(sorted((ip,other)))\n                if near_seen.get(pair)!=minute:\n                    near_pairs[pair]+=1\n                    near_seen[pair]=minute\n\n        recent.append((ts,ip))\n        recent_count[ip]+=1\n\nfinally:\n    proc.stdout.close()\n    err=proc.stderr.read().strip()\n    rc=proc.wait()\n\nif rc:\n    sys.exit(\'Journal读取失败：\'+safe(err,350))\n\npair_mins=Counter()\npair_days=defaultdict(set)\npair_span={}\ncrowded=[]\noverlap_mins=Counter()\n\nfor minute,ips in minute_ips.items():\n    if len(ips)<2:\n        continue\n\n    for ip in ips:\n        overlap_mins[ip]+=1\n\n    if len(ips)>128:\n        crowded.append((minute,len(ips),tuple(sorted(ips))))\n        continue\n\n    for pair in combinations(sorted(ips),2):\n        pair_mins[pair]+=1\n        pair_days[pair].add(day(minute*60))\n        if pair not in pair_span:\n            pair_span[pair]=[minute,minute]\n        else:\n            pair_span[pair][0]=min(pair_span[pair][0],minute)\n            pair_span[pair][1]=max(pair_span[pair][1],minute)\n\nrank=sorted(S,key=lambda ip:(-S[ip][\'count\'],-S[ip][\'denied\'],ip))\n\nprint(\'\\n\'+\'=\'*72)\nprint(f\'VLESS 滥用与共享深度审计 | 端口 {PORT}\')\nprint(\'=\'*72)\nprint(\'节点:\',unit)\nprint(\'类型:\',meta_values.get(\'LANDING\',\'普通/未标注\'))\nprint(\'IP_LIMIT:\',meta_values.get(\'IP_LIMIT\',\'未知\'))\nprint(\'查询范围:\', \'节点创建以来\' if DAYS==0 else str(DAYS)+\'天\')\nprint(\'开始:\',stamp(start))\nprint(\'结束:\',stamp(now))\nprint(\'实际最早记录:\',stamp(first_event) if first_event else \'无\')\nprint(\'实际最近记录:\',stamp(last_event) if last_event else \'无\')\nprint(\'访问日志配置:\',access)\nprint(\'成功代理连接:\',format(accepted,\',\'))\nprint(\'拒绝记录:\',format(rejected,\',\'))\nprint(\'不同来源IP:\',len(S))\nprint(\'解析失败:\',bad,\'JSON异常:\',bad_json,\'其他格式:\',unmatched)\nprint(\'日志时间倒退:\',reversed_clock)\n\nif examples:\n    print(\'未识别日志样例:\')\n    for x in examples:\n        print(\' \',x)\n\nif access==\'none\':\n    print(\'警告：Xray访问日志被禁用\')\n\nif not accepted:\n    print(\'警告：无成功代理记录，不代表无人使用\')\n\nprint(\'\\n【1/9 全部来源IP与访问详情】\')\n\nfor i,ip in enumerate(rank,1):\n    s=S[ip]\n    peak=max(s[\'mins\'].values(),default=0)\n    flags=[]\n\n    if s[\'smtp\']:\n        flags.append(\'SMTP=\'+str(s[\'smtp\']))\n    if s[\'p2p\'] or s[\'tracker\']:\n        flags.append(\'P2P线索=\'+str(s[\'p2p\']+s[\'tracker\']))\n    if len(s[\'remotehosts\'])>=20 and s[\'remote\']>=40:\n        flags.append(\'远程端口大量多目标\')\n    if any(len(hour_dst_ips[(ip,h)])>=40 and len(hour_dst_ports[(ip,h)])>=12 for h in s[\'hours\']):\n        flags.append(\'疑似端口/主机扫描\')\n    if s[\'dns\']>=500:\n        flags.append(\'高频DNS=\'+str(s[\'dns\']))\n    if s[\'nonglobal\']:\n        flags.append(\'非公网目标=\'+str(sum(s[\'nonglobal\'].values())))\n    if any(len(v)>15 for v in s[\'hostports\'].values()):\n        flags.append(\'同目标IP多端口\')\n    if peak>=120:\n        flags.append(\'高频连接=\'+str(peak)+\'/分钟\')\n    if overlap_mins[ip]>=3:\n        flags.append(\'多IP同分钟=\'+str(overlap_mins[ip]))\n\n    print(\'\\n\'+\'-\'*72)\n    print(f\'{i}. {ip}\')\n    print(\'连接:\',format(s[\'count\'],\',\'),\'TCP:\',format(s[\'tcp\'],\',\'),\'UDP:\',format(s[\'udp\'],\',\'))\n    print(\'拒绝:\',s[\'denied\'])\n    print(\'活跃:\',len(s[\'days\']),\'天\',len(s[\'mins\']),\'分钟\')\n    print(\'首次:\',stamp(s[\'first\']) if s[\'first\'] else \'-\')\n    print(\'最近:\',stamp(s[\'last\']) if s[\'last\'] else \'-\')\n    print(\'独立目标:\',len(s[\'hostset\']))\n    print(\'独立目标IP:\',len(s[\'iphosts\']))\n    print(\'目标端口种类:\',len(s[\'portset\']))\n    print(\'峰值:\',peak,\'次/分钟\')\n    print(\'风险标记:\',\'；\'.join(flags) if flags else \'未触发阈值，不代表没有风险\')\n\n    if s[\'nonglobal\']:\n        print(\'\\n  非公网目标TOP10:\')\n        for pos,(host,num) in enumerate(s[\'nonglobal\'].most_common(10),1):\n            print(f\'    {pos:2}. {safe(host,100)}  ({num:,}次)\')\n\n    multis=sorted(((len(v),k) for k,v in s[\'hostports\'].items() if len(v)>=10),reverse=True)\n    if multis:\n        print(\'\\n  同一目标IP多端口TOP10:\')\n        for pos,(cnt,host) in enumerate(multis[:10],1):\n            print(f\'    {pos:2}. {safe(host,100)}  ({cnt:,}个端口)\')\n\n    print(\'\\n  访问目标TOP15（每个目标独立一行）:\')\n    for pos,(host,num) in enumerate(s[\'targets\'].most_common(15),1):\n        print(f\'    {pos:2}. {safe(host,105)}  ({num:,}次)\')\n    rest=len(s[\'targets\'])-15\n    if rest>0:\n        print(f\'    其余{rest:,}种目标未展开，已全部计入统计\')\n\nif not rank:\n    print(\'暂无成功代理连接记录\')\n\nprint(\'\\n【2/9 多IP共享嫌疑分析】\')\nprint(\'不同IP出现的分钟:\',sum(len(x)>=2 for x in minute_ips.values()))\nprint(\'不同IP出现的小时:\',sum(len(x)>=2 for x in hour_ips.values()))\n\nprint(\'\\n10秒以内不同来源IP建立连接的组合:\')\nfor pair,k in near_pairs.most_common():\n    cross=net(pair[0])!=net(pair[1])\n    print(pair[0],\'+\',pair[1])\n    print(\'  重叠分钟:\',k)\n    print(\'  网段:\', \'不同网段\' if cross else \'相同网段\')\nif not near_pairs:\n    print(\'无\')\n\nprint(\'\\n同一分钟不同来源IP累计重叠:\')\nfor pair,k in pair_mins.most_common():\n    lo,hi=pair_span[pair]\n    cross=net(pair[0])!=net(pair[1])\n    print(\'\\n\',pair[0],\'+\',pair[1])\n    print(\'  重叠:\',k,\'分钟\')\n    print(\'  跨越:\',len(pair_days[pair]),\'天\')\n    print(\'  首次:\',stamp(lo*60))\n    print(\'  最近:\',stamp(hi*60))\n    print(\'  网段:\', \'不同网段\' if cross else \'相同网段\')\n    if k>=3 and len(pair_days[pair])>=2 and cross:\n        print(\'  标记:优先核对共享\')\nif not pair_mins:\n    print(\'无\')\n\nif crowded:\n    print(\'\\n超过128个IP的分钟（跳过两两组合，保留全部IP）:\')\n    for m,k,ips in sorted(crowded,reverse=True):\n        print(stamp(m*60),k,\'个\')\n        for ip in ips:\n            print(\' \',ip)\n\nprint(\'\\n同一分钟最多不同IP:\',max((len(x) for x in minute_ips.values()),default=0))\nprint(\'\\n多IP同分钟TOP30:\')\nshown=0\nfor m,ips in sorted(minute_ips.items(),key=lambda x:(-len(x[1]),-x[0])):\n    if len(ips)<2:\n        break\n    print(stamp(m*60),\'|\',len(ips),\'个来源IP\')\n    for ip in sorted(ips):\n        print(\' \',ip)\n    shown+=1\n    if shown>=30:\n        break\n\nprint(\'\\n【3/9 每日来源IP与活动时段】\')\nfor dy in sorted(day_ips):\n    print(\'\\n\',dy,\'|\',len(day_ips[dy]),\'个来源IP\')\n    for ip in sorted(day_ips[dy],key=lambda x:(-S[x][\'days\'][dy],x)):\n        a,b=S[ip][\'day_spans\'][dy]\n        print(\' \',ip)\n        print(\'   连接:\',format(S[ip][\'days\'][dy],\',\'))\n        print(\'   首次:\',stamp(a)[11:],\'最近:\',stamp(b)[11:])\n\nprint(\'\\n【4/9 常见滥用用途与异常端口】\')\nkinds=[\n    (\'SMTP发信端口25/465/587/2525\',\'smtp\'),\n    (\'P2P常见端口\',\'p2p\'),\n    (\'Tracker/DHT域名特征\',\'tracker\'),\n    (\'DNS端口53/853\',\'dns\'),\n    (\'远程登录与数据库端口\',\'remote\')\n]\nfor title,kind in kinds:\n    print(\'\\n\',title)\n    found=False\n    for ip in rank:\n        if S[ip][kind]:\n            found=True\n            print(\' \',ip,\':\',S[ip][kind],\'次\')\n            print(\'  该来源IP目的端口TOP15:\')\n            for pos,(pp,num) in enumerate(S[ip][\'ports\'].most_common(15),1):\n                print(f\'    {pos:2}. {pp}  ({num:,}次)\')\n    if not found:\n        print(\' 无\')\n\nprint(\'\\n每个IP的目标离散度:\')\nfor ip in rank:\n    hs=[(len(hour_dst_ips[(ip,h)]),len(hour_dst_ports[(ip,h)]),h) for h in S[ip][\'hours\']]\n    a,b,h=max(hs,default=(0,0,0))\n    c,e,q=max(hs,key=lambda x:x[1],default=(0,0,0))\n    print(ip)\n    print(\'  单小时最多不同目标IP:\',a)\n    print(\'  当时不同目标端口:\',b)\n    print(\'  单小时最多不同目标端口:\',e)\n\nprint(\'\\n【5/9 全局访问排行TOP30】\')\nfor name,c in [(\'域名\',top_domains),(\'目标\',top_targets)]:\n    print(\'\\n\',name,\'| 总种类:\',len(c))\n    for pos,(k,v) in enumerate(c.most_common(30),1):\n        print(f\'  {pos:2}. {safe(k,110)}  ({v:,}次)\')\n\nprint(\'\\n【6/9 每个来源IP连接峰值TOP3】\')\nfor ip in rank:\n    s=S[ip]\n    print(\'\\n\',ip,\'| 活跃:\',len(s[\'days\']),\'天\')\n    for m,v in s[\'mins\'].most_common(3):\n        print(\'  \',stamp(m*60),f\'{v:,}次/分钟\')\n\nprint(\'\\n【7/9 当前ESTABLISHED TCP连接】\')\ntry:\n    r=subprocess.run(\n        [\'ss\',\'-Htn\',\'state\',\'established\',f\'( sport = :{PORT} )\'],\n        capture_output=True,text=True,errors=\'replace\',timeout=8\n    )\n    if r.returncode:\n        print(\'ss查询失败:\',safe(r.stderr,170))\n    else:\n        peers=Counter()\n        invalid=0\n        for line in r.stdout.splitlines():\n            try:\n                peers[peerip(line.split()[-1])]+=1\n            except (ValueError,IndexError):\n                invalid+=1\n        for ip,k in peers.most_common():\n            print(\' \',ip,k,\'条\')\n        print(\'当前不同来源IP:\',len(peers))\n        print(\'当前已建立TCP连接:\',sum(peers.values()))\n        print(\'无法解析:\',invalid)\n        if len(peers)>=2:\n            print(\'注意：当前多个IP有TCP连接，不等于证明多人共享\')\nexcept (OSError,subprocess.TimeoutExpired) as e:\n    print(\'ss查询不可用:\',safe(e))\n\nprint(\'\\n【8/9 目标协议/端口统计（独立板块）】\')\nprint(\'\\n全局目标协议/端口TOP30：\')\nfor pos,(pp,num) in enumerate(top_ports.most_common(30),1):\n    print(f\'  {pos:2}. {pp}  ({num:,}次)\')\nif not top_ports:\n    print(\'  暂无可统计记录\')\nfor ip in rank:\n    print(f\'\\n来源IP：{ip}\')\n    print(\'  目标协议/端口（全部逐行）：\')\n    for pos,(pp,num) in enumerate(S[ip][\'ports\'].most_common(),1):\n        print(f\'    {pos:2}. {pp}  ({num:,}次)\')\n    if not S[ip][\'ports\']:\n        print(\'    无成功代理连接的目标端口记录\')\n\nprint(\'\\n【9/9 统计边界与只读说明】\')\nprint(\'全部可解析来源IP和连接均已参加统计。\')\nprint(\'TOP访问目标仅限制展示条数，不限制统计范围。\')\nprint(\'10秒内连接不等于真正同时在线。\')\nprint(\'连接次数不等于流量大小或网页打开次数。\')\nprint(\'SMTP、P2P、扫描指标只是风险线索，不能直接证明滥用。\')\nprint(\'普通443端口也可能承载P2P流量。\')\nprint(\'无法恢复未保留的历史日志。\')\nprint(\'防火墙提前拦截的连接可能不产生Xray访问记录。\')\nprint(\'本命令不修改节点、配额、WG、限速、防火墙或服务。\')\nprint(\'\\n审计完成。\')'; python3 -B - "$AUDIT_TMP" <<< $'import ast, pathlib, sys\nast.parse(pathlib.Path(sys.argv[1]).read_text())'; install -m 0755 "$AUDIT_TMP" "$DEST"; echo "已安装 vless-abuse；查询：PORT=40000 DAYS=7 vless-abuse"; )
 ```
 
 出现“已安装 vless-abuse”后，日常只用 `PORT=40000 DAYS=7 vless-abuse`。这是本 README 新增的独立工具，尚未包含在仓库原安装器中；运行 `vless.sh` 不会自动安装它。需要删除时执行：
@@ -2161,7 +1566,7 @@ SOCKS5 日志迁移后的回退不应依靠重新运行旧安装器覆盖；需�
 - **V4 Watchdog CPU 优化**：批量复用 nftables 状态查询，减少 25 个临时节点巡检时的重复开销；不会改变已有节点的端口、UUID、配额及到期时间。实际 CPU 节省取决于真实连接数和流量，不能由节点数量推算。
 - **WG-NAT 握手时间修复**：Watchdog 判断握手有效期时使用检查当下的时间，避免将本轮巡检开始之后出现的新握手误判为“未来握手”。
 - **发布范围**：本次 V4 主要更新 `vless.sh`（及测试和 CI）。`nat.sh`、`vpswg.sh`、`natjichang.sh` 等仍为各自已发布的文件，运行 `vless.sh` **不会**自动重新部署这些独立脚本。
-- **主动握手探测**：NAT 出口机的 `nat.sh` 支持为各 Peer 发送定时数据探测包。该功能与 V4 的 Watchdog 握手时间修复不同；只更新 VPS 的 V4 不会替旧 Peer 自动创建 NAT 端探测定时器。
+- **该版本的 NAT 探测**：当时的实现为各 Peer 创建探测定时器。新版接管后的探测与恢复由每个接口的 `jieshu-wg` 协调定时器执行。
 - **生产升级提示**：优先做 VPS 快照和节点状态备份；在维护窗口升级，并确认回滚方法。安装 V4 管理模块可能刷新 nftables 规则与 systemd 定时器；无需为安装 V4 而重新创建现有节点或重新运行 WG 的 `init/add`。服务商按一小时平均 CPU 考核时，三分钟测量只能参考，不能代替完整一小时统计。
 
 </details>
@@ -2191,10 +1596,10 @@ SOCKS5 日志迁移后的回退不应依靠重新运行旧安装器覆盖；需�
 
 - **临时节点看门狗：** 连续第三次恢复失败后启动持久化的 72 小时宽限；宽限期内恢复健康，原 UUID、端口、到期时间不变，并取消倒计时。
 - **宽限届满：** 最终重试依旧失败就按规则删除临时节点，即使当时 NAT 出口整体不可达也不豁免。自然到期节点按正常到期规则清理。
-- **V4 CPU 批量优化与 WG 握手时间修复：** 已包含在正式版 `vless.sh`。它们不会替 NAT 出口机执行 `probe-enable`，也不保证把所有断线都归因于 Watchdog；发现问题请先比对 WG 握手、路由、Xray 服务和 Watchdog 日志。
-- **NAT 主动探测：** 新版 `nat.sh` 在新增/更新 Peer 成功后会*尝试*启用该 Peer 的 systemd 定时器，正常情况下约每 10 秒发送一次普通 WG 内网探测包（不是每 10 秒强制产生一次加密握手）。依赖 `ping`，且 timer 启动必须成功；安装文件、成功创建 Peer、实际启用 timer 是三个不同状态。删除 Peer 会尝试停用对应探测。以前就存在的旧 Peer，不会因只更新 GitHub 或执行 VPS 端 `vless.sh` 而自动开启。
-- **Peer 身份与地址：** `hy2`、`helan` 等是 NAT 管理员自行取的名称，**不能**单凭名字判断是哪台 VPS。启用探测前应核对 `/etc/wireguard/wg-exit-peers.d/<name>.peer` 的 `PublicKey`/`AllowedIPs`，与目标 VPS 的 `wg show wg-nat` 相匹配；避免把探测发给错误的 Peer。
-- **生产 NAT：** `nat.sh init/add/del` 均可能重启整条 WG 接口，影响其他 VPS；必须备份、安排维护窗口并确认回滚方法，不可当作无中断热更新。
+- **V4 CPU 批量优化与 WG 握手时间修复：** 已包含在正式版 `vless.sh`。新版受管隧道按共享接口与路由参数复用健康检查，各节点继续单独处理配额、IP 限制和清理。故障时比对 WG 握手、路由、Xray 与 Watchdog 日志。
+- **NAT 主动探测：** 已接管的接口由 `jieshu-wg-reconcile@wg-exit.timer` 周期维护。已经登记、具有 Endpoint 的 Peer 可接收数据探测。用 `probe-status` 查看开关，用实际握手和业务连通性确认恢复。
+- **Peer 身份与地址：** `hy2`、`helan` 等是管理员指定的名称。操作前通过 `wg show wg-exit allowed-ips` 核对活跃 Peer 的公钥和 `/32`，与目标 VPS 的 `wg show wg-nat public-key` 及接口地址对照。
+- **生产 NAT：** 已接管后使用同名 `add`、`del` 在线更新目标 Peer。整接口停机、监听端口或路由参数变更应走维护流程。旧模式的管理脚本仍会在增删时重启共享接口，先完成第 6.6 节的备份与接管。
 
 ---
 
