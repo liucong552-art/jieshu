@@ -36,6 +36,7 @@ WG_PORT="${WG_PORT:-$DEFAULT_WG_PORT}"
 WG_ADDR="${WG_ADDR:-$DEFAULT_WG_ADDR}"
 PERSISTENT_KEEPALIVE="${PERSISTENT_KEEPALIVE:-$DEFAULT_PERSISTENT_KEEPALIVE}"
 WAN_IF="${WAN_IF:-}"
+WG_LISTEN_PORT="${WG_LISTEN_PORT:-}"
 
 # 平台兼容策略：只设置最低版本，不限制最高版本，后续 Debian/Ubuntu
 # 发布新版本时无需因 codename 变化而修改脚本。
@@ -579,6 +580,14 @@ PrivateKey = ${nat_priv}
 # 规则由幂等 helper 和 watchdog 维护；manager 模式复用当前管理锁，避免 PostUp 自锁。
 PostUp = /usr/local/sbin/wg_exit_firewall.sh --manager %i
 CFG
+  if [[ -n "$WG_LISTEN_PORT" ]]; then
+    validate_uint_range "$WG_LISTEN_PORT" 1 65535 "WG_LISTEN_PORT"
+    printf 'ListenPort = %s\n' "$WG_LISTEN_PORT" >>"$out"
+  elif [[ -f "$CONF_FILE" ]]; then
+    # Legacy refreshes must also preserve an explicitly configured local port.
+    sed -n '/^[[:space:]]*\[Peer\][[:space:]]*$/q; /^[[:space:]]*ListenPort[[:space:]]*=/p' \
+      "$CONF_FILE" >>"$out"
+  fi
 
   if [[ -d "$PEER_DIR" ]]; then
     while IFS= read -r peer; do
@@ -992,18 +1001,30 @@ then
   exit 0
 fi
 
-iptables -w 5 -N "$WG_FWD_CHAIN" 2>/dev/null || true
-iptables -w 5 -F "$WG_FWD_CHAIN"
-iptables -w 5 -A "$WG_FWD_CHAIN" -i "$WG_IF" -o "$WAN_IF" -s "$WG_SOURCE_CIDR" -j ACCEPT
-iptables -w 5 -A "$WG_FWD_CHAIN" -i "$WAN_IF" -o "$WG_IF" -d "$WG_SOURCE_CIDR" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-while iptables -w 5 -D FORWARD -m comment --comment "$OWNER" -j "$WG_FWD_CHAIN" >/dev/null 2>&1; do :; done
-iptables -w 5 -I FORWARD -m comment --comment "$OWNER" -j "$WG_FWD_CHAIN"
-
-iptables -w 5 -t nat -N "$WG_NAT_CHAIN" 2>/dev/null || true
-iptables -w 5 -t nat -F "$WG_NAT_CHAIN"
-iptables -w 5 -t nat -A "$WG_NAT_CHAIN" -s "$WG_SOURCE_CIDR" -o "$WAN_IF" -j MASQUERADE
-while iptables -w 5 -t nat -D POSTROUTING -m comment --comment "$OWNER" -j "$WG_NAT_CHAIN" >/dev/null 2>&1; do :; done
-iptables -w 5 -t nat -I POSTROUTING -m comment --comment "$OWNER" -j "$WG_NAT_CHAIN"
+# Only the owned chains and jumps are touched. A restore COMMIT applies one
+# complete table at a time, avoiding a window with an empty live chain.
+forward_rules="$(iptables -w 5 -S FORWARD)"
+nat_rules="$(iptables -w 5 -t nat -S POSTROUTING)"
+{
+  printf '*filter\n:%s - [0:0]\n' "$WG_FWD_CHAIN"
+  printf -- '-A %s -i %s -o %s -s %s -j ACCEPT\n' "$WG_FWD_CHAIN" "$WG_IF" "$WAN_IF" "$WG_SOURCE_CIDR"
+  printf -- '-A %s -i %s -o %s -d %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n' \
+    "$WG_FWD_CHAIN" "$WAN_IF" "$WG_IF" "$WG_SOURCE_CIDR"
+  while IFS= read -r rule; do
+    if [[ "${rule//\"/}" == "-A FORWARD -m comment --comment $OWNER -j $WG_FWD_CHAIN" ]]; then
+      printf -- '-D FORWARD -m comment --comment %s -j %s\n' "$OWNER" "$WG_FWD_CHAIN"
+    fi
+  done <<<"$forward_rules"
+  printf -- '-I FORWARD 1 -m comment --comment %s -j %s\nCOMMIT\n' "$OWNER" "$WG_FWD_CHAIN"
+  printf '*nat\n:%s - [0:0]\n' "$WG_NAT_CHAIN"
+  printf -- '-A %s -s %s -o %s -j MASQUERADE\n' "$WG_NAT_CHAIN" "$WG_SOURCE_CIDR" "$WAN_IF"
+  while IFS= read -r rule; do
+    if [[ "${rule//\"/}" == "-A POSTROUTING -m comment --comment $OWNER -j $WG_NAT_CHAIN" ]]; then
+      printf -- '-D POSTROUTING -m comment --comment %s -j %s\n' "$OWNER" "$WG_NAT_CHAIN"
+    fi
+  done <<<"$nat_rules"
+  printf -- '-I POSTROUTING 1 -m comment --comment %s -j %s\nCOMMIT\n' "$OWNER" "$WG_NAT_CHAIN"
+} | iptables-restore -w 5 --noflush
 
 iptables -w 5 -C FORWARD -m comment --comment "$OWNER" -j "$WG_FWD_CHAIN" >/dev/null
 iptables -w 5 -t nat -C POSTROUTING -m comment --comment "$OWNER" -j "$WG_NAT_CHAIN" >/dev/null
@@ -1420,11 +1441,21 @@ main(){
       init)
         [[ $# -eq 1 ]] || fail "用法: bash $0 init"
         merge_saved_state_if_exists
+        if [[ -n "$WG_LISTEN_PORT" ]]; then
+          [[ "$(sed -n 's/^[[:space:]]*ListenPort[[:space:]]*=[[:space:]]*//p' "$CONF_FILE")" == "$WG_LISTEN_PORT" ]] \
+            || fail "修改本机监听端口需要维护窗口"
+        fi
         [[ "$(sed -n 's/^WG_ADDR=//p' "$STATE_FILE")" == "$WG_ADDR" &&
            "$(sed -n 's/^WAN_IF=//p' "$STATE_FILE")" == "$WAN_IF" &&
            "$(sed -n 's/^WG_PORT=//p' "$STATE_FILE")" == "$WG_PORT" &&
            "$(sed -n 's/^PERSISTENT_KEEPALIVE=//p' "$STATE_FILE")" == "$PERSISTENT_KEEPALIVE" ]] \
           || fail "修改共享接口参数前请按维护流程迁移"
+        exec 9>"/run/lock/vr-wg-exit-${WG_IF}.lock"
+        flock -w 30 9 || fail "另一个 ${WG_IF} 管理任务仍在运行"
+        install_firewall_components
+        "$FIREWALL_SCRIPT" --manager "$WG_IF"
+        systemctl start "wg-exit-firewall@${WG_IF}.timer"
+        flock -u 9
         exec "$RECONCILER" reconcile "$WG_IF"
         ;;
       add)

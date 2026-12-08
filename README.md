@@ -1020,7 +1020,7 @@ socks5 del 41004                    # 删除本机端口 41004 对应的 SOCKS5 
 - WG-NAT 使用的 UDP 端口默认是 `51820`，需结合两端防火墙与实际部署放行。
 - 本文命令使用 **Bash**；端口、域名、公钥和 Peer 名称均需替换为自己的实际值。
 
-> `nat.sh` 在 NAT 出口机运行，`vpswg.sh` 和 `natjichang.sh` 在 VLESS VPS 运行。共享 NAT 上执行 `init/add/del` 可能重启整个 WG 接口并影响其他 VPS，应安排维护窗口。
+> `nat.sh` 在 NAT 出口机运行，`vpswg.sh` 和 `natjichang.sh` 在 VLESS VPS 运行。建议使用随仓库交付的 [WG-NAT 恢复组件和迁移流程](docs/wg-nat-recovery.md)。接管后可在线新增和删除 Peer。单文件旧模式仍适用原有维护窗口要求。
 
 ### 先确认运行位置
 

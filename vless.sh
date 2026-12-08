@@ -4577,7 +4577,7 @@ if [[ "$PORT" =~ ^[0-9]+$ ]]; then
   vr_il_delete_managed_port "$PORT" || cleanup_rc=1
 fi
 
-rm -f "$CFG" "$UNIT_FILE" "$URL_FILE"
+rm -f "$CFG" "$UNIT_FILE" "$URL_FILE" "${VR_LOCK_DIR}/${TAG}.nat-dns.json"
 if (( cleanup_rc == 0 )); then
   rm -f "$META"
 else
@@ -5704,6 +5704,16 @@ if (( REMAIN <= 0 )); then
   exit 0
 fi
 
+if [[ "$(vr_meta_get "$META" LANDING 2>/dev/null || true)" == "nat" ]]; then
+  WG_IF="$(vr_meta_get "$META" WG_IF)"
+  if [[ "$WG_IF" =~ ^[A-Za-z0-9_.-]{1,15}$ &&
+        -f "/etc/wireguard/${WG_IF}.jieshu/state.json" ]]; then
+    MARK="$(vr_meta_get "$META" MARK)"
+    RUNTIME_CFG="${VR_LOCK_DIR}/${TAG}.nat-dns.json"
+    /usr/local/sbin/jieshu-wg proxy-config "$CFG" "$RUNTIME_CFG" "$MARK"
+    CFG="$RUNTIME_CFG"
+  fi
+fi
 exec timeout --foreground "$REMAIN" "$XRAY_BIN" run -config "$CFG"
 __VR_FILE_27__
 chmod 755 '/usr/local/sbin/vless_run_temp.sh'

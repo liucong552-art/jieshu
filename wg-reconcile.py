@@ -296,6 +296,12 @@ def legacy_names(interface):
             for file in sorted(interface.legacy.glob("*.peer"))}
 
 
+def retire_legacy_timers(interface):
+    # Older installers placed the per-peer instances here using systemd-escape.
+    for timer in (SYSTEMD / "timers.target.wants").glob(f"vr-wg-{interface.name}-peer-probe@*.timer"):
+        run("systemctl", "disable", "--now", timer.name, timeout=15)
+
+
 def migrate(interface, role, drop, observe):
     with interface.lock(role, wait=15):
         if interface.state_path.exists():
@@ -361,6 +367,8 @@ Environment=WG_ENDPOINT_RESOLUTION_RETRIES=0
         write_json(interface.state_path, state)
         write_file(interface.conf, base)
     reconcile(interface)
+    if role == "exit":
+        retire_legacy_timers(interface)
 
 
 def read_wg_map(interface, kind):
@@ -695,6 +703,38 @@ def peer_probe_command(interface, args):
         print(f"{name} probe={'disabled' if name in disabled else 'enabled'}")
 
 
+def legacy_config(interface):
+    """Export a DNS-independent fallback using the current desired peers."""
+    state = interface.state()
+    with interface.lock(state["role"], wait=15):
+        state = interface.state()
+        base = read_secure(interface.directory / "base.conf")
+        cached = read_json(interface.cache_path, {})
+        parts = [base.rstrip()]
+        now = int(time.time())
+        for name, peer in state["peers"].items():
+            lines = ["[Peer]", f"# name: {name}", f"PublicKey = {peer['key']}",
+                     f"AllowedIPs = {peer['allowed']}", f"PersistentKeepalive = {peer['keepalive']}"]
+            if peer["psk"]:
+                lines.append(f"PresharedKey = {peer['psk']}")
+            saved = cached.get(peer["key"], {})
+            if (peer["host"] and saved.get("host") == peer["host"] and saved.get("port") == peer["port"]
+                    and 0 <= now - saved["time"] <= CACHE_MAX):
+                host, port = parse_endpoint(saved["endpoint"])
+                lines.append(f"Endpoint = {valid_ip(host)}:{port}")
+            elif peer["host"]:
+                try:
+                    address = valid_ip(peer["host"])
+                except ValueError:
+                    print(f"{name}: no authenticated endpoint; omitted from fallback endpoint list")
+                else:
+                    lines.append(f"Endpoint = {address}:{peer['port']}")
+            parts.append("\n".join(lines))
+        target = interface.directory / "rollback.conf"
+        write_file(target, "\n\n".join(parts) + "\n")
+        print(target)
+
+
 def ready(interface, args):
     state = interface.state()
     if state["role"] != "vps" or state["maintenance"]:
@@ -719,6 +759,37 @@ def ready(interface, args):
     run("/usr/local/sbin/wg_nat_guard.sh", "--check", interface.name, timeout=15)
 
 
+def nat_proxy_config(source, target, mark):
+    """Build a private runtime config; keep node identity and accounting files intact."""
+    if not 1 <= mark <= 0xffffffff:
+        raise ConfigError("invalid NAT proxy mark")
+    config = json.loads(read_secure(source))
+    outbounds = config["outbounds"]
+    nat = next((item for item in outbounds if item.get("tag") == "nat"), {})
+    if (nat.get("protocol") != "freedom"
+            or nat.get("streamSettings", {}).get("sockopt", {}).get("mark") != mark):
+        raise ConfigError("NAT proxy outbound is not marked as expected")
+    if config.get("dns") or any(item.get("tag") == "jieshu-nat-dns-egress" for item in outbounds):
+        raise ConfigError("custom NAT DNS config requires explicit migration")
+    # Remote DoH goes through the router. Use IP literals so bootstrapping the
+    # resolver never needs the VPS system resolver. ForceIPv4 prevents fallback
+    # to system DNS when the tunnel or DoH fails.
+    nat.setdefault("settings", {})["domainStrategy"] = "ForceIPv4"
+    config["dns"] = {
+        "tag": "jieshu-nat-dns",
+        "queryStrategy": "UseIPv4",
+        "servers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
+    }
+    outbounds.append({
+        "tag": "jieshu-nat-dns-egress", "protocol": "freedom",
+        "settings": {"domainStrategy": "AsIs"},
+        "streamSettings": {"sockopt": {"mark": mark}},
+    })
+    config.setdefault("routing", {}).setdefault("rules", []).insert(
+        0, {"type": "field", "inboundTag": ["jieshu-nat-dns"], "outboundTag": "jieshu-nat-dns-egress"})
+    write_json(target, config, durable=False)
+
+
 def status(interface):
     state = interface.state()
     peer_states = read_json(interface.local_path, {}).get("peers", {}) if RUN.exists() else {}
@@ -736,8 +807,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("install")
+    proxy = actions.add_parser("proxy-config")
+    proxy.add_argument("source", type=Path)
+    proxy.add_argument("target", type=Path)
+    proxy.add_argument("mark", type=int)
     for action in ("migrate", "reconcile", "add", "delete", "gateway", "ready",
-                   "status", "maintenance", "probe"):
+                   "status", "maintenance", "probe", "legacy-config"):
         command = actions.add_parser(action)
         command.add_argument("interface")
         if action == "migrate":
@@ -769,6 +844,9 @@ def main():
     if args.action == "install":
         install()
         return
+    if args.action == "proxy-config":
+        nat_proxy_config(args.source, args.target, args.mark)
+        return
     interface = Interface(args.interface)
     if args.action == "migrate":
         migrate(interface, args.role, args.drop, args.observe)
@@ -782,6 +860,8 @@ def main():
         ready(interface, args)
     elif args.action == "probe":
         peer_probe_command(interface, args)
+    elif args.action == "legacy-config":
+        legacy_config(interface)
     elif args.action == "maintenance":
         with interface.lock(interface.state()["role"], wait=15):
             state = interface.state()
