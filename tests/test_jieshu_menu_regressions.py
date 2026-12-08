@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import runpy
@@ -5,13 +6,32 @@ import shutil
 import subprocess
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 MENU = runpy.run_path(str(Path(__file__).resolve().parents[1] / "jieshu-menu.py"))
 
 
 class MenuTests(unittest.TestCase):
+    def test_wg_delete_shows_target_and_requires_confirmation_then_stays_in_menu(self):
+        peer = {"name": "lab-offline", "key": "lab-pub", "allowed": "10.66.66.3/32"}
+        state = {"interface": "wg-exit", "peers": [peer]}
+        for confirmed in (False, True):
+            api = SimpleNamespace(Failure=ValueError, installed=lambda name: name == "nat",
+                                  run=Mock(return_value=json.dumps(state)), confirm=Mock(return_value=confirmed))
+            draw = Mock()
+            with patch("builtins.input", side_effect=["9", "1", "0"]) as menu_input:
+                MENU["wg_manage"](api, {"render_wg": draw})
+            self.assertEqual(menu_input.call_count, 3)
+            self.assertEqual(draw.call_args_list, [
+                call(state, [peer], numbered=True), call(state, [peer]),
+            ])
+            self.assertIn("lab-offline（10.66.66.3/32）", api.confirm.call_args.args[0])
+            invocations = [call("jieshu-wg", "status", "wg-exit", "--json", capture=True)]
+            if confirmed:
+                invocations.append(call("jieshu-wg", "delete", "wg-exit", "lab-offline", "--expect-key=lab-pub"))
+            self.assertEqual(api.run.call_args_list, invocations)
+
     def test_batch_respects_protected_ssh_port(self):
         api = SimpleNamespace(Failure=ValueError, confirm=Mock())
         rows = [("WG-NAT · bench · 59350", {"port": "59350", "instance": "a"*32})]

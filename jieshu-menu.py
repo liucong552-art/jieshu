@@ -15,12 +15,16 @@ def choose(title, rows, *, port_entry=False):
     for number, (label, _) in enumerate(rows, 1):
         print(f"  {number}. {label}")
     print("  0. 返回")
+    return choose_number([value for _, value in rows], port_entry=port_entry)
+
+
+def choose_number(values, *, port_entry=False, prompt="请选择: "):
     while True:
-        value = input("请选择: ").strip()
+        value = input(prompt).strip()
         if value in ("", "0"):
             return None
-        if value.isascii() and value.isdecimal() and 1 <= int(value) <= len(rows):
-            return rows[int(value) - 1][1]
+        if value.isascii() and value.isdecimal() and 1 <= int(value) <= len(values):
+            return values[int(value) - 1]
         if port_entry and re.fullmatch(r"[1-9][0-9]{0,4}", value) and int(value) <= 65535:
             return ("port", value)
         print("请选择列表里的编号。")
@@ -242,11 +246,11 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
         if api.installed("socks5"):
             rows.append(("从 SOCKS5 成功访问历史创建白名单", "white-history"))
         rows.append(("批量解除全部来源白名单", "white-clear"))
-    operation = choose("防火墙限制", rows)
+    operation = choose("访问限制", rows)
     if operation == "white-clear":
         report = app.script("jieshu-admin.sh", "white-list", capture=True)
-        ports = re.findall(r"(?m)^【端口 ([0-9]+)】", report)
-        print(report)
+        view = runpy.run_path(str(Path(__file__).with_name("jieshu-views.py")))["firewall_view"]
+        ports = dict.fromkeys(view(report, "white-list"))
         if ports and field("这些端口将不再限制来源 IP。输入 全部 确认") == "全部":
             app.script("jieshu-admin.sh", "white-del", "--all", env={"JIESHU_WHITE_REMOVE_PORTS": ",".join(ports)})
         return
@@ -256,7 +260,9 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
     if not operation:
         return
     if operation.endswith("-list"):
-        app.script("jieshu-admin.sh", operation)
+        report = app.script("jieshu-admin.sh", operation, capture=True)
+        view = runpy.run_path(str(Path(__file__).with_name("jieshu-views.py")))["firewall_view"]
+        view(report, operation, selected_port)
         return
     p = selected_port or integer(api, "本机监听端口（请核对，尤其是 SSH 端口）", 1, 65535)
     env = {"PORT": p, "P": p}
@@ -453,8 +459,8 @@ def node_action(app, api, node):
     actions = [("查看详情", "show"), ("查看连接链接", "link"),
                ("设置总配额并清零", "quota"), ("取消配额", "quota-del"),
                ("查询 IP 限制或占位", "ips"), ("设置 IP 限制", "ip-set"),
-               ("取消 IP 限制", "ip-del"), ("实时 TCP 连接", "connections"), ("查看节点运行日志", "logs"),
-               ("防火墙限制", "firewall")]
+               ("取消 IP 限制", "ip-del"), ("查看当前 TCP 连接", "connections"), ("查看节点运行日志", "logs"),
+               ("访问限制", "firewall")]
     if api.installed("socks5-traffic" if socks else "vless-traffic"):
         actions.append(("每日流量", "traffic"))
     if socks or api.installed("vless-abuse"):
@@ -473,7 +479,8 @@ def node_action(app, api, node):
         print("节点实例已变化，请从总览重新选择。")
         return False
     if action == "connections":
-        execute("ss", "-Htn", "state", "established", f"( sport = :{p} )")
+        report = execute("ss", "-Htn", "state", "established", f"( sport = :{p} )", capture=True)
+        runpy.run_path(str(app.source / "jieshu-views.py"))["tcp_connections"](report, p)
     elif action == "logs":
         unit = f"socks5-@{name}.service" if socks else "xray.service" if node["main"] else f"{name}.service"
         count = integer(api, "最近日志行数", 1, 1000, default="80")
@@ -638,56 +645,94 @@ def node_batches(app, api, views):
     print(f"完成 {len(targets)-failed} 个，未完成 {failed} 个。")
 
 
-def wg_manage(app, api):
+def wg_manage(api, views):
     interfaces = [(label, name) for label, name, active in
                   (("NAT 出口", "wg-exit", api.installed("nat")), ("VLESS VPS", "wg-nat", api.installed("wg-vps")))
                   if active]
     if not interfaces:
         return
-    interface = interfaces[0][1] if len(interfaces) == 1 else choose("WG 接口", interfaces)
-    if not interface:
-        return
-    actions = [("查看连接和接入服务器", "status"), ("立即尝试恢复", "reconcile"), ("查看故障日志", "logs"),
-               ("暂停自动恢复", "on"), ("恢复自动维护", "off"), ("查看本机公钥", "pub")]
-    if interface == "wg-nat":
-        actions.append(("握手、防泄漏与出网检查", "health"))
-    else:
-        actions.extend([("查看或控制 Peer 探测", "probe"), ("编辑已有 Peer", "edit"),
-                        ("删除 Peer", "delete")])
-    action = choose("WireGuard 管理", actions)
-    if action == "status" or (action == "reconcile" and api.confirm("立即检查并尝试恢复此接口？")):
+    while True:
+        interface = interfaces[0][1] if len(interfaces) == 1 else choose("WG 接口", interfaces)
+        if not interface:
+            return
+        actions = [("查看连接和接入服务器", "status"), ("立即尝试恢复", "reconcile"), ("查看故障日志", "logs"),
+                   ("暂停自动恢复", "on"), ("恢复自动维护", "off"), ("查看本机公钥", "pub")]
+        if interface == "wg-nat":
+            actions.append(("握手、防泄漏与出网检查", "health"))
+        else:
+            actions.extend([("查看或控制 Peer 探测", "probe"), ("编辑已有 Peer", "edit"),
+                            ("删除 Peer", "delete")])
+        while action := choose(f"WireGuard 管理 · {interface}", actions):
+            try:
+                wg_action(api, views, interface, action)
+            except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+                print(f"未完成：{error}")
+        if len(interfaces) == 1:
+            return
+
+
+def wg_action(api, views, interface, action):
+    if action in ("status", "probe", "edit", "delete"):
+        snapshot = json.loads(api.run("jieshu-wg", "status", interface, "--json", capture=True))
+        peers = snapshot["peers"]
+        if action == "status":
+            print(f"{interface} · 本机隧道 IP {snapshot['address']}")
+            print(f"接口{'运行中' if snapshot['live'] else '未运行'} · "
+                  f"自动恢复{'已暂停' if snapshot['maintenance'] else '已启用'}")
+            views["render_wg"](snapshot, peers)
+        else:
+            views["render_wg"](snapshot, peers, numbered=True)
+            if peers and (peer := choose_number(peers, prompt="输入 Peer 序号，0 返回: ")):
+                wg_peer_action(api, views, snapshot, peer, action)
+    elif action == "reconcile" and api.confirm("立即检查并尝试恢复此接口？"):
         api.run("jieshu-wg", action, interface)
     elif action == "logs":
-        api.run("journalctl", "--no-pager", "-u", f"jieshu-wg-reconcile@{interface}.service", "-n", "80")
+        api.run("journalctl", "--no-pager", "-u", f"jieshu-wg-reconcile@{interface}.service", "-n", "80",
+                "-o", "short-iso", env={"TZ": "Asia/Shanghai"})
     elif action in ("on", "off"):
-        if api.confirm(f"切换 {interface} 的维护模式为 {action}？"):
+        label = "暂停自动恢复" if action == "on" else "恢复自动维护"
+        if api.confirm(f"{interface} {label}？"):
             api.run("jieshu-wg", "maintenance", interface, action)
+            print(f"{interface} 已{label}。")
     elif action == "pub":
         print((api.WGS / f"{interface}.pub").read_text(encoding="ascii").strip())
     elif action == "health":
-        app.health()
-    elif action in ("probe", "edit", "delete"):
-        state = api.read(api.WGS / f"{interface}.jieshu/state.json")
-        peers = state.get("peers", {})
-        name = choose("选择 Peer", [(f"{name} · {peer['allowed']}", name) for name, peer in sorted(peers.items())])
-        if not name:
-            return
-        if action == "probe":
-            mode = choose("探测操作", [("查看状态", "status"), ("立即探测", "once"),
-                                      ("开启定时探测", "enable"), ("关闭定时探测", "disable")])
-            if mode and (mode not in ("enable", "disable") or api.confirm(f"修改 {name} 的探测设置？")):
-                api.run("jieshu-wg", "probe", interface, mode, name)
-        elif action == "delete":
-            if api.confirm(f"删除 {name} 的 NAT 接入？该 VPS 的 WG-NAT 节点将失去出口。"):
-                api.run("jieshu-wg", "delete", interface, name)
-        else:
-            peer = peers[name]
-            endpoint = field("VPS 域名或 IPv4，主动连接填 -", peer["host"] or "-")
-            endpoint = endpoint if endpoint == "-" else api.host(endpoint)
+        api.run("wg_nat_healthcheck.sh", timeout=45)
+
+
+def wg_peer_action(api, views, snapshot, peer, action):
+    interface, name = snapshot["interface"], peer["name"]
+    expected = f"--expect-key={peer['key']}"
+    if action == "probe":
+        options = {"status": "查看状态", "once": "立即探测", "enable": "开启定时探测", "disable": "关闭定时探测"}
+        choices = [(label, mode) for mode, label in options.items()]
+        while mode := choose(f"探测操作 · {name} · {peer['allowed']}", choices):
+            if mode in ("enable", "disable") and not api.confirm(f"{options[mode]} · {name}？"):
+                continue
+            if mode == "status":
+                views["wg_probe_status"](peer)
+                continue
+            result = json.loads(api.run("jieshu-wg", "probe", interface, mode, name, expected, "--json", capture=True))
+            peer["probe"] = result["enabled"]
+            views["wg_probe_status"](peer, result if mode == "once" else None)
+    elif action == "delete":
+        print("将删除以下接入服务器")
+        views["render_wg"](snapshot, [peer])
+        if api.confirm(f"删除 {name}（{peer['allowed']}）？该 VPS 的 WG-NAT 节点将失去出口。"):
+            api.run("jieshu-wg", "delete", interface, name, expected)
+            print(f"已删除 {name}（{peer['allowed']}）。")
+    else:
+        print(f"正在编辑 {name}（{peer['allowed']}）")
+        endpoint = field("VPS 域名或 IPv4，VPS 主动连接填 -", peer["host"] or "-")
+        endpoint = endpoint if endpoint == "-" else api.host(endpoint)
+        args = [f"--endpoint={endpoint}"]
+        if endpoint != "-":
             udp = integer(api, "VPS UDP 端口", 1, 65535, default=str(peer["port"] or 51820))
-            public_key = api.key(field("VPS 公钥（留空保留原值）", peer["key"]))
-            if api.confirm(f"更新 {name}，保留已分配地址 {peer['allowed']}？"):
-                api.run("jieshu-wg", "add", interface, name, public_key, f"--endpoint={endpoint}", f"--port={udp}")
+            args.append(f"--port={udp}")
+        public_key = field("VPS 公钥（留空保留原值）")
+        public_key = api.key(public_key) if public_key else peer["key"]
+        if api.confirm(f"更新 {name}，保留已分配地址 {peer['allowed']}？"):
+            api.run("jieshu-wg", "add", interface, name, public_key, expected, *args)
 
 
 def menu(app, api):
@@ -720,7 +765,7 @@ def menu(app, api):
             if action == "install":
                 installation(app, api)
             elif action == "status":
-                app.status()
+                app.status(views["render_table"])
             elif action == "update":
                 app.script("jieshu.sh", "update-plan")
             elif action == "resume":
@@ -760,6 +805,6 @@ def menu(app, api):
             elif action == "limit":
                 limiter(app, api)
             elif action == "wg":
-                wg_manage(app, api)
+                wg_manage(api, views)
         except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
             print(f"未完成：{error}")

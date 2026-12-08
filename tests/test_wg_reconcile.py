@@ -1,7 +1,11 @@
 import importlib.util
+import io
 import ipaddress
+import json
 import os
 from pathlib import Path
+from contextlib import nullcontext, redirect_stdout
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,6 +22,35 @@ class PeerRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.interface = Mock()
         self.peer = {"key": "peer-key", "host": "example.net", "port": 51820}
+
+    def test_json_status_collects_handshakes_once_and_excludes_preshared_keys(self):
+        self.interface.name = "wg-exit"
+        self.interface.device.return_value = True
+        peer = dict(self.peer, allowed="10.66.66.3/32", psk="sensitive")
+        self.interface.state.return_value = dict(peers={"lab": peer}, role="exit",
+                                                 address="10.66.66.2/24", maintenance=False)
+        self.interface.wg.side_effect = ["peer-key\t192.0.2.2:51820", "peer-key\t230"]
+        target = io.StringIO()
+        with patch.object(wg, "RUN", Mock(exists=Mock(return_value=False))), \
+                patch.object(wg.time, "time", return_value=250), redirect_stdout(target):
+            wg.status(self.interface, as_json=True)
+        self.assertEqual(self.interface.wg.call_count, 2)
+        self.assertNotIn("sensitive", target.getvalue())
+        status = json.loads(target.getvalue())["peers"][0]
+        self.assertEqual(status["age"], 20)
+        self.assertTrue(status["fresh"])
+
+    def test_stale_selection_is_rejected_before_any_peer_mutation(self):
+        self.interface.lock.return_value = nullcontext()
+        self.interface.state.return_value = {"peers": {"lab": dict(key="new-key")}, "role": "exit"}
+        for action in ("add", "delete", "probe"):
+            args = SimpleNamespace(name="lab", action=action, expect_key="old-key", mode="disable")
+            handler = wg.peer_probe_command if action == "probe" else wg.change_peer
+            with self.subTest(action=action), patch.object(wg, "write_json") as save:
+                with self.assertRaisesRegex(wg.ConfigError, "重新选择"):
+                    handler(self.interface, args)
+                save.assert_not_called()
+        self.interface.wg_set.assert_not_called()
 
     def test_legacy_peer_endpoints_are_outside_base_interface(self):
         base, peers = wg.config_sections(

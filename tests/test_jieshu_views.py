@@ -73,6 +73,39 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(disabled, plain)
         self.assert_aligned(colored, 120)
 
+    def test_wg_status_and_peer_picker_share_one_frame_at_every_width(self):
+        peer = dict(name="lab-vps", allowed="10.66.66.3/32", host="vps.example.net", port=51820,
+                    actual="192.0.2.30:51820", loaded=True, fresh=True,
+                    handshake=1704067200, age=45, repair="healthy")
+        waiting = dict(peer, name="lab-offline", host="", actual="(none)", handshake=0,
+                       age=None, fresh=False, repair="waiting_for_peer")
+        for width in (70, 80, 118, 160):
+            with self.subTest(width=width):
+                rendered = self.capture(lambda: VIEWS["render_wg"](
+                    {"role": "exit", "live": True}, [peer, waiting], numbered=True), width=width)
+                self.assert_aligned(rendered, width)
+                self.assertEqual(rendered.count("┏"), 1)
+                for value in ("序号", "北京时间", "2024-01-01", "08:00:00", "0分45秒",
+                              "近期已握手", "尚未握手", "由对端发起"):
+                    self.assertIn(value, rendered)
+                self.assertNotIn("1704067200", rendered)
+
+    def test_restriction_tables_preserve_rule_details_and_filter_node_port(self):
+        whitelist = ("【端口 40000】 正常 | 开机恢复：已启用\n协议：TCP、UDP\n"
+                     "TCP IPv4：192.0.2.44\nTCP IPv6：2001:db8::5\n"
+                     "UDP IPv4：192.0.2.44\nUDP IPv6：2001:db8::6\n"
+                     "【端口 40001】 未生效 | 开机恢复：未启用\n协议：TCP\n"
+                     "TCP IPv4：192.0.2.45\nTCP IPv6：全部拦截")
+        rendered = self.capture(lambda: VIEWS["firewall_view"](whitelist, "white-list", "40000"), width=70)
+        self.assert_aligned(rendered, 70)
+        for value in ("40000", "TCP", "UDP", "192.0.2.44", "2001:db8::5", "2001:db8::6", "已启用"):
+            self.assertIn(value, rendered)
+        self.assertNotIn("40001", rendered)
+        paused = "端口: 40000\nTCP : YES\nUDP : NO\n状态: ⚠️ 规则不完整"
+        rendered = self.capture(lambda: VIEWS["firewall_view"](paused, "pause-list"))
+        self.assertIn("规则不完整", rendered)
+        self.assertIn("未封禁", rendered)
+
     def test_reset_table_uses_metadata_only_and_orders_upcoming_entries(self):
         step = VIEWS["D30"]
         valid = dict(port="45000", label="WG-NAT", quota=1000, pending=False, deleting=False,
