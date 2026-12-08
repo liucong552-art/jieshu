@@ -360,7 +360,7 @@ def limiter(app, api, selected_port=None, *, owned=True, owner=None):
                ("设置静态限速", "set"), ("修改上传限速", "up"), ("修改下载限速", "down"),
                ("启用自动限速", "auto"), ("关闭自动限速", "off"), ("取消此端口限速", "del")]
     if not selected_port:
-        actions.append(("批量限速", "batch"))
+        actions.extend((("核查全部限速的内核规则", "audit"), ("批量限速", "batch")))
     action = choose("端口限速", actions)
     if not action:
         return
@@ -373,6 +373,10 @@ def limiter(app, api, selected_port=None, *, owned=True, owner=None):
         return
     if action == "batch":
         batch_limit(app, api)
+        return
+    if action == "audit":
+        result = api.run("portbw", "audit", check=False)
+        print("限速内核校验通过。" if result.returncode == 0 else "限速内核校验失败，请查看上方详情。")
         return
     p = selected_port or integer(api, "限制的本机端口", 1, 65535)
     if action == "auto-status":

@@ -85,6 +85,15 @@ class ViewTests(unittest.TestCase):
         for value in ("下次重置（北京时间）", "等待重置", "不限量", "配置异常"):
             self.assertIn(value, rendered)
 
+    def test_rule_snapshot_keeps_table_declaration_and_rejects_other_families(self):
+        nftables = [
+            {"table": {"family": "inet", "name": "s5m_ip"}},
+            {"table": {"family": "ip", "name": "s5m_ip"}},
+            {"chain": {"family": "inet", "table": "s5m_ip", "name": "input"}},
+            {"rule": {"family": "inet", "table": "s5m_quota", "chain": "input"}},
+        ]
+        self.assertEqual(VIEWS["table_rows"](nftables, "s5m_ip"), [nftables[0], nftables[2]])
+
     def test_abnormal_includes_missing_guards_and_unknown_state(self):
         node = dict(status="运行中", wg=None, pending=False, limit="未限速", firewall="无", guard="正常")
         self.assertFalse(VIEWS["abnormal"](node))

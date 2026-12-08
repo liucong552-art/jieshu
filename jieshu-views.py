@@ -57,8 +57,10 @@ def output(api, *command):
 
 
 def table_rows(items, table):
-    return [item for item in items if any(isinstance(rec, dict) and rec.get("table") == table
-                                          for rec in item.values())]
+    return [item for item in items if any(
+        isinstance(rec, dict) and rec.get("family") == "inet"
+        and (rec.get("table") == table or (kind == "table" and rec.get("name") == table))
+        for kind, rec in item.items())]
 
 
 def wireguard_key(meta):
