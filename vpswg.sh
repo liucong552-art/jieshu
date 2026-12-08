@@ -644,6 +644,16 @@ require_supported_platform
 validate_ifname "$WG_IF" "WG_IF"
 install_packages
 require_wireguard_kernel
+reconcile_source="$(dirname -- "${BASH_SOURCE[0]}")/wg-reconcile.py"
+if [[ -f "$reconcile_source" ]] && grep -Fq 'def backfill_command(' "$reconcile_source"; then
+  if ! cmp -s "$reconcile_source" "$RECONCILER"; then
+    python3 "$reconcile_source" install
+  fi
+elif ! "$RECONCILER" backfill-command --help >/dev/null 2>&1; then
+  ref="${JIESHU_WG_REF:-main}"
+  [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "无效的 WG-NAT 版本"
+  ( d="$(mktemp -d)"; trap 'rm -rf -- "$d"' EXIT; curl -fsSL "https://raw.githubusercontent.com/liucong552-art/jieshu/$ref/wg-reconcile.py" -o "$d/wg-reconcile.py"; python3 "$d/wg-reconcile.py" install )
+fi
 
 install -d -m 700 "$WG_DIR"
 install -d -m 755 /usr/local/sbin
@@ -664,6 +674,18 @@ fi
 merge_saved_runtime_parameters
 MARK_DEC="$(norm_mark "$MARK_RAW")"
 validate_runtime_parameters
+if [[ ! -f "$MANAGED_STATE" && -f "$STATE_FILE" && -f "$CONF_FILE" &&
+      "$(resolve_current_addr)" == "$(conf_address)" &&
+      "$(state_value WG_PORT)" == "$WG_PORT" && "$(state_value MARK)" == "$MARK_DEC" &&
+      "$(state_value TABLE_ID)" == "$TABLE_ID" && "$(state_value RULE_PRIORITY)" == "$RULE_PRIORITY" &&
+      "$(state_value FAILCLOSE_METRIC)" == "$FAILCLOSE_METRIC" &&
+      "$(state_value WG_ROUTE_METRIC)" == "$WG_ROUTE_METRIC" ]] &&
+      grep -q '^[[:space:]]*\[Peer\][[:space:]]*$' "$CONF_FILE"; then
+  # Keep the temp lock, but release the WG lock for the coordinator.
+  flock -u 9
+  "$RECONCILER" migrate "$WG_IF" vps
+  flock -w 120 9 || fail "另一个 ${WG_IF} 管理任务仍在运行"
+fi
 managed=0
 if [[ -f "$MANAGED_STATE" ]]; then
   [[ -x "$RECONCILER" ]] || fail "缺少 WG 恢复组件，请重新安装 wg-reconcile.py"
@@ -969,8 +991,10 @@ mv -f -- "$tmp_conf" "$CONF_FILE"
 
 prepare_policy_rule_migration
 
-if ! restart_wg; then
-  fail "VPS 端 WireGuard 启动失败，已尽量恢复旧配置和状态"
+if grep -q '^[[:space:]]*\[Peer\][[:space:]]*$' "$CONF_FILE" || ip link show dev "$WG_IF" >/dev/null 2>&1; then
+  if ! restart_wg; then
+    fail "VPS 端 WireGuard 启动失败，已尽量恢复旧配置和状态"
+  fi
 fi
 fi
 
@@ -983,6 +1007,7 @@ while iptables -w 5 -D INPUT -p udp --dport "$WG_PORT" -m comment --comment "vps
 SET_PEER_TMP="$(mktemp /usr/local/sbin/.wg_nat_set_peer.XXXXXX)"
 cat >"$SET_PEER_TMP" <<'SH_SET_PEER'
 #!/usr/bin/env bash
+# jieshu-wg-auto-backfill-v1
 set -Eeuo pipefail
 
 WG_PORT_EXPLICIT="${WG_PORT+x}"
@@ -1014,6 +1039,21 @@ OLD_RULE_PRIORITY=""
 OLD_WG_PORT=""
 OLD_FAILCLOSE_METRIC="42760"
 OLD_WG_ROUTE_METRIC="10"
+RECONCILER="/usr/local/sbin/jieshu-wg"
+MANAGED_STATE="$WG_DIR/$WG_IF.jieshu/state.json"
+
+managed_backfill(){
+  local -a args=(gateway "$WG_IF" "$1")
+  [[ -z "${2:-}" ]] || args+=(--address="$2")
+  [[ -z "${3:-}" ]] || args+=(--endpoint="$3")
+  "$RECONCILER" "${args[@]}"
+  echo "✅ 已回填 NAT Peer，VPS WG 地址：$(state_value WG_ADDR)"
+  if [[ "$WG_IF" == wg-nat ]]; then
+    echo "出口检查：/usr/local/sbin/wg_nat_healthcheck.sh"
+  else
+    echo "出口检查：WG_IF=$WG_IF /usr/local/sbin/wg_nat_healthcheck.sh"
+  fi
+}
 
 on_error(){
   local rc=$?
@@ -1261,15 +1301,12 @@ restore_previous_peer_state(){
 
 need_root
 validate_ifname "$WG_IF"
-if [[ -f "/etc/wireguard/${WG_IF}.jieshu/state.json" ]]; then
-  [[ $# -ge 1 && $# -le 3 ]] || fail "用法: wg_nat_set_peer.sh <NAT_PUBLIC_KEY> [VPS_WG_ADDR] [NAT_ENDPOINT:PORT]"
-  [[ -x /usr/local/sbin/jieshu-wg ]] || fail "缺少 jieshu-wg"
-  managed_args=(gateway "$WG_IF" "$1")
-  [[ -z "${2:-}" ]] || managed_args+=(--address="$2")
-  [[ -z "${3:-}" ]] || managed_args+=(--endpoint="$3")
-  exec /usr/local/sbin/jieshu-wg "${managed_args[@]}"
+[[ $# -ge 1 && $# -le 3 ]] || fail "用法: wg_nat_set_peer.sh <NAT_PUBLIC_KEY> [VPS_WG_ADDR] [NAT_ENDPOINT:PORT]"
+[[ -x "$RECONCILER" ]] || fail "缺少 WG 恢复组件，请重新执行 NAT 输出的整行回填命令"
+if [[ -f "$MANAGED_STATE" ]]; then
+  managed_backfill "$@"
+  exit 0
 fi
-[[ $# -le 2 ]] || fail "固定 NAT Endpoint 需要先迁移到 jieshu-wg"
 command -v flock >/dev/null 2>&1 || fail "缺少 flock"
 install -d -m 755 /run/lock
 install -d -m 755 /run/vless-reality
@@ -1278,6 +1315,12 @@ flock -w 120 8 || fail "临时节点创建/清理任务仍在运行"
 export VR_TEMP_LOCK_HELD=1
 exec 9>"/run/lock/vr-vpswg-${WG_IF}.lock"
 flock -w 120 9 || fail "另一个 ${WG_IF} 管理任务仍在运行"
+if [[ -f "$MANAGED_STATE" ]]; then
+  flock -u 9
+  flock -u 8
+  managed_backfill "$@"
+  exit 0
+fi
 if [[ -f "$STATE_FILE" ]]; then
   [[ "$(stat -c %u "$STATE_FILE" 2>/dev/null || echo -1)" == "0" ]] || fail "状态文件必须属于 root"
   state_mode="$(stat -c %a "$STATE_FILE" 2>/dev/null || echo 777)"
@@ -1369,6 +1412,22 @@ for temp_meta in /var/lib/vless-reality/temp/*.env; do
 done
 VPS_PRIV="$(cat "$KEY_FILE")"
 
+# Adopt an already configured legacy Peer without restarting the interface.
+if [[ -s "$CONF_FILE" && "$(conf_address)" == "$WG_ADDR_FINAL" &&
+      "$(state_value WG_PORT)" == "$WG_PORT" &&
+      "$OLD_MARK_DEC" == "$MARK_DEC" && "$OLD_TABLE_ID" == "$TABLE_ID" &&
+      "$OLD_RULE_PRIORITY" == "$RULE_PRIORITY" && "$OLD_WG_ROUTE_METRIC" == "$WG_ROUTE_METRIC" &&
+      "$OLD_FAILCLOSE_METRIC" == "$FAILCLOSE_METRIC" ]] &&
+   grep -q '^[[:space:]]*\[Peer\][[:space:]]*$' "$CONF_FILE"; then
+  flock -u 9
+  "$RECONCILER" migrate "$WG_IF" vps
+  flock -u 8
+  managed_backfill "$NAT_PUB" "$WG_ADDR_FINAL" "${3:-}"
+  exit 0
+fi
+ip -j -4 addr show | python3 -c 'import json,sys; name,addr=sys.argv[1:]; sys.exit(any(link["ifname"] != name and any(a.get("local") == addr for a in link.get("addr_info", [])) for link in json.load(sys.stdin)))' "$WG_IF" "${WG_ADDR_FINAL%/*}" \
+  || fail "NAT 分配的 WG 地址已被本机另一接口占用"
+
 backup=""
 state_backup=""
 had_state=0
@@ -1445,9 +1504,10 @@ TX_ACTIVE=0
 rm -rf -- "$TX_DIR"
 TX_DIR=""
 
-echo "✅ 已回填 NAT 公钥并启动 ${WG_IF}"
-echo "VPS WG 地址: ${WG_ADDR_FINAL}"
-echo "下一步可执行：/usr/local/sbin/wg_nat_healthcheck.sh"
+flock -u 9
+"$RECONCILER" migrate "$WG_IF" vps
+flock -u 8
+managed_backfill "$NAT_PUB" "$WG_ADDR_FINAL" "${3:-}"
 SH_SET_PEER
 chmod 755 "$SET_PEER_TMP"
 bash -n "$SET_PEER_TMP"
@@ -1654,10 +1714,10 @@ MAIN_TX_DIR=""
 
 if [[ -x "$RECONCILER" ]]; then
   flock -u 9
-  if (( managed == 0 )); then
-    "$RECONCILER" migrate "$WG_IF" vps
-  else
+  if (( managed == 1 )); then
     "$RECONCILER" reconcile "$WG_IF"
+  elif grep -q '^[[:space:]]*\[Peer\][[:space:]]*$' "$CONF_FILE"; then
+    "$RECONCILER" migrate "$WG_IF" vps
   fi
 fi
 
@@ -1668,10 +1728,15 @@ echo "==================== VPS WG 公钥 ===================="
 echo "${VPS_PUB}"
 echo "======================================================"
 echo
-echo "下一步：去 NAT 机执行（不需要填写 10.66.66.X/32）："
-echo "bash /root/nat.sh add <name> <VPS域名或IP> '${VPS_PUB}'"
+echo "去 NAT 机原样执行下一行，按提示输入 Peer 名称和 VPS 域名或 IPv4："
+if [[ "$WG_PORT" == 51820 ]]; then
+  printf "read -r -p 'Peer 名称: ' name && read -r -p 'VPS 域名或 IPv4: ' endpoint && bash /root/nat.sh add \"\$name\" \"\$endpoint\" '%s'\n" "$VPS_PUB"
+else
+  printf "read -r -p 'Peer 名称: ' name && read -r -p 'VPS 域名或 IPv4: ' endpoint && jieshu-wg add wg-exit \"\$name\" '%s' --endpoint \"\$endpoint\" --port %s\n" "$VPS_PUB" "$WG_PORT"
+fi
 echo
-echo "例如："
-echo "bash /root/nat.sh add hy2 hy2.liucna.com '${VPS_PUB}'"
-echo
-echo "NAT 成功后会打印一条完整的 wg_nat_set_peer.sh 命令；回到本机原样执行即可。"
+echo "仅当 NAT 已配置固定 UDP 入站并选择 VPS 主动连接时，改用下面这一行："
+printf "read -r -p 'Peer 名称: ' name && bash /root/nat.sh add \"\$name\" - '%s'\n" "$VPS_PUB"
+echo "如果 NAT 有端口映射或必须指定公开域名，改用下面这一行："
+printf "read -r -p 'Peer 名称: ' name && read -r -p 'NAT 公网域名或 IP:UDP 端口: ' endpoint && [[ -n \"\$endpoint\" ]] && WG_NAT_ENDPOINT=\"\$endpoint\" bash /root/nat.sh add \"\$name\" - '%s'\n" "$VPS_PUB"
+echo "NAT 添加成功后，回本机原样执行它打印的整行回填命令。"

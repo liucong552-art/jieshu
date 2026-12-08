@@ -4,8 +4,8 @@
 
 ## 新安装与现有接口接管
 
-1. 在两端通过 `sudo python3 wg-reconcile.py install` 安装本机助手和 unit。保留各端当前的 WireGuard 密钥、地址、策略路由参数、端口和防火墙。
-2. **新部署**先运行 NAT `bash nat.sh init` 和 VPS `bash vpswg.sh`。两个安装器检测助手后自动接管接口。沿用 NAT `nat.sh add` 与 VPS `wg_nat_set_peer.sh` 的回填流程。指定每个 Peer 的独立目标端口可使用 `jieshu-wg add wg-exit NAME PUBLIC_KEY --endpoint HOST --port PORT`。
+1. 常规安装和升级使用 [README 的单行命令](../README.md#wg-nat)。`nat.sh init` 和 `vpswg.sh` 自动安装配套助手。已有部署保留原 WireGuard 密钥、地址、策略路由参数、端口及防火墙。
+2. **新部署**从 VPS 复制程序打印的 NAT 添加命令，按提示输入 Peer 名称和 VPS 域名或 IPv4。再将 NAT 打印的整行回填命令复制回 VPS。首次回填自动配置分配的地址、启动并接管接口。自定义 VPS 目标端口时，VPS 安装器的输出会带上该端口。
 3. **现有 NAT**在拿到配置备份后先运行 `jieshu-wg migrate wg-exit exit --observe`，核对实际 Peer 与接口。确认后去掉 `--observe`。现场存在废弃 Peer 时，用 `--drop NAME` 明确退役，可重复指定。在线接管保留当前接口、监听 socket 及健康 Peer。升级同版本的 `nat.sh` 后执行 `bash nat.sh init` 刷新出口防火墙助手。对未接管的旧配置直接运行旧 `init` 仍可能重启接口。
 4. **现有 VPS**在安装助手后运行同版本 `bash vpswg.sh` 更新 guard、预检和健康检查并接管。如确需避免首次更新旧 guard 时重启 WG，可先在安排的窗口用 `jieshu-wg migrate wg-nat vps --observe` 核对并去掉 `--observe` 接管，马上运行 `vpswg.sh` 更新 guard。对于已接管接口，重复执行默认参数的 `vpswg.sh` 保留 live 接口。部署同版本的 `vless.sh` 与 `natjichang.sh` 以刷新共享隧道检查和已有 unit 使用的 helper。
 5. 检查 `jieshu-wg status IFACE`、`systemctl status jieshu-wg-reconcile@IFACE.timer`，在 VPS 上通过 `WG_EXPECTED_EXIT_IP=出口IPv4 wg_nat_healthcheck.sh` 复核。对已有临时节点安排逐个正常重启，使新 launcher 为各节点加载带 mark 的 DoH 配置。持久节点配置、UUID、链接、到期时间、计数、限速和 IP 槽位继续使用原数据。
@@ -16,7 +16,7 @@
 
 - 每接口一个 timer。接口缺失时在启用状态下有限速恢复。Peer 解析、注册和端点验证按公钥隔离。NSS 解析没有候选会报 `endpoint_unresolved`。新解析的地址只有在旧握手不可用时才尝试，成功认证后才写入有时限的缓存。DNS 记录只接收可用公网 IPv4，固定 IPv4 可显式指定私网地址。例行故障探测不会重整接口。
 - 有意停用时先执行 `jieshu-wg maintenance IFACE on`，再按维护步骤停止接口。恢复后执行 `jieshu-wg maintenance IFACE off` 交由 timer 收敛。或使用 systemd disable/mask 停止自动重建。已管理接口的地址、策略路由和监听端口变更需要协调维护。
-- 默认 NAT 主动发起，允许 VPS 随认证报文学习 NAT 的 UDP 端口。固定 UDP 入站已经验证的 NAT 可以在首次初始化时单独配置 `WG_LISTEN_PORT`。使用 `nat.sh add NAME - PUBLIC_KEY` 注册由 VPS 主动联系的 Peer，并在 VPS 回填时加第三个参数 `NAT_IP_OR_HOST:PORT`。VPS 用 `-` 清除配置中的主动拨号端点，运行中的已认证地址继续按 WireGuard 规则使用。供应商入站策略、出口来源和业务影响按部署另行验收。
+- 默认 NAT 主动发起，VPS 随认证报文学习 NAT 的 UDP 端口。配置固定 NAT UDP 入站并验证可达后，可使用 VPS 安装器打印的主动连接命令。NAT 将实际公开地址和监听端口自动放入回填命令；有上游映射或指定域名时使用脚本打印的另一条命令，在提示中输入公开 Endpoint。供应商入站策略、出口来源和业务影响按部署另行验收。
 - IPv4 mark 走专用表，接口丢失时表保留 `prohibit`，OUTPUT 拒绝同 mark 从非 WG 接口离开。项目 NAT 节点的标记 IPv6 出站被拒绝。VLESS 业务域名的 DoH 经同一 mark，使用内置的两个 IPv4 HTTPS 解析器，没有系统 DNS 回退。探测脚本的控制面解析继续走 VPS 管理网络。若现有 NAT 节点使用定制的 Xray DNS，先审核其迁移并保留配置副本。
 - Shared tunnel 健康每轮按策略 tuple 查询一次。无健康隧道时不重复拉起同组监听器。仍按节点累计恢复失败，第三次失败开始持久 72 小时宽限。健康复验清零，到期及原开机门禁通过后继续使用原强制清理路径。
 

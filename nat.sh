@@ -204,12 +204,29 @@ need_packages(){
   apt-get update -o Acquire::Retries=3 >/dev/null \
     || fail "apt-get update 失败；请检查 ${OS_PRETTY_NAME} 的软件源"
   apt_install_with_universe_retry \
-    "$wg_package" iproute2 iptables curl ca-certificates procps kmod findutils util-linux coreutils iputils-ping
+    "$wg_package" iproute2 iptables curl ca-certificates procps kmod findutils util-linux coreutils iputils-ping python3
 
   local cmd
-  for cmd in wg wg-quick ip iptables curl sysctl modprobe find flock timeout sha256sum; do
+  for cmd in wg wg-quick ip iptables curl sysctl modprobe find flock timeout sha256sum python3; do
     command -v "$cmd" >/dev/null 2>&1 || fail "依赖安装后仍缺少命令：${cmd}"
   done
+}
+
+install_reconciler(){
+  local source ref
+  source="$(dirname -- "${BASH_SOURCE[0]}")/wg-reconcile.py"
+  if [[ -f "$source" ]] && grep -Fq 'def backfill_command(' "$source"; then
+    cmp -s "$source" "$RECONCILER" && return 0
+    command -v python3 >/dev/null || need_packages
+    python3 "$source" install
+  elif ! "$RECONCILER" backfill-command --help >/dev/null 2>&1; then
+    if ! command -v python3 >/dev/null || ! command -v curl >/dev/null; then
+      need_packages
+    fi
+    ref="${JIESHU_WG_REF:-main}"
+    [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "无效的 WG-NAT 版本"
+    ( d="$(mktemp -d)"; trap 'rm -rf -- "$d"' EXIT; curl -fsSL "https://raw.githubusercontent.com/liucong552-art/jieshu/$ref/wg-reconcile.py" -o "$d/wg-reconcile.py"; python3 "$d/wg-reconcile.py" install )
+  fi
 }
 
 require_wireguard_kernel(){
@@ -1197,7 +1214,11 @@ cmd_add(){
   echo "VPS Interface Address: ${vps_local_addr}"
   echo
   echo "================ 在 VPS 原样执行下面这一条 ================"
-  printf "/usr/local/sbin/wg_nat_set_peer.sh '%s' '%s'\n" "$nat_pub" "$vps_local_addr"
+  if "$RECONCILER" backfill-command --help >/dev/null 2>&1; then
+    "$RECONCILER" backfill-command "$nat_pub" "$vps_local_addr"
+  else
+    printf "/usr/local/sbin/wg_nat_set_peer.sh '%s' '%s'\n" "$nat_pub" "$vps_local_addr"
+  fi
   echo "==========================================================="
   echo "提示：地址已经自动分配，不需要你手填 10.66.66.X/32。"
 }
@@ -1435,6 +1456,19 @@ main(){
   local cmd="${1:-}"
   validate_runtime_parameters
   require_supported_platform
+  if [[ "$cmd" == init && $# -eq 1 ]]; then
+    install_reconciler
+    if [[ ! -f "$MANAGED_STATE" && -s "$CONF_FILE" && -s "$STATE_FILE" && -x "$FIREWALL_SCRIPT" ]]; then
+      merge_saved_state_if_exists
+      if [[ "$(sed -n 's/^WG_ADDR=//p' "$STATE_FILE")" == "$WG_ADDR" &&
+            "$(sed -n 's/^WAN_IF=//p' "$STATE_FILE")" == "$WAN_IF" &&
+            "$(sed -n 's/^WG_PORT=//p' "$STATE_FILE")" == "$WG_PORT" &&
+            "$(sed -n 's/^PERSISTENT_KEEPALIVE=//p' "$STATE_FILE")" == "$PERSISTENT_KEEPALIVE" &&
+            ( -z "$WG_LISTEN_PORT" || "$(sed -n 's/^[[:space:]]*ListenPort[[:space:]]*=[[:space:]]*//p' "$CONF_FILE")" == "$WG_LISTEN_PORT" ) ]]; then
+        "$RECONCILER" migrate "$WG_IF" exit
+      fi
+    fi
+  fi
   if [[ -f "$MANAGED_STATE" ]]; then
     [[ -x "$RECONCILER" ]] || fail "缺少 WG 恢复组件，请从同一版本重新安装 wg-reconcile.py"
     case "$cmd" in
