@@ -138,7 +138,8 @@ def abnormal(node):
 
 def snapshot(api, *, check_wg=True):
     now = int(time.time())
-    raw = output(api, "nft", "-j", "-n", "-a", "list", "ruleset")
+    # The native SOCKS5 validator expects symbolic protocol names in nft JSON.
+    raw = output(api, "nft", "-j", "-a", "list", "ruleset")
     try:
         rules = json.loads(raw)["nftables"] if raw else None
     except (ValueError, KeyError, TypeError):

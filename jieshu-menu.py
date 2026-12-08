@@ -276,10 +276,10 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
             app.script("jieshu-admin.sh", operation, env=env)
 
 
-def auto_limit_options(api):
+def auto_limit_options(api, *, after="45s"):
     parameters = (
         ("up", "基础上传 Mbps", "40"), ("down", "基础下载 Mbps", "40"),
-        ("trigger", "触发阈值百分比", "100"), ("after", "连续触发时长（如 45s）", "45s"),
+        ("trigger", "触发阈值百分比", "100"), ("after", "连续触发时长（秒填 s，分钟填 m）", after),
         ("auto-up", "降档上传 Mbps", "18"), ("auto-down", "降档下载 Mbps", "18"),
         ("hold", "保护时长（如 120s）", "120s"), ("cooldown", "冷却时长（如 0s）", "0s"),
     )
@@ -339,7 +339,7 @@ def batch_limit(app, api):
     if not targets:
         print("没有可选的 WG-NAT 临时节点。")
         return
-    options = auto_limit_options(api)
+    options = auto_limit_options(api, after="60s")
     if options is None or not api.confirm("为以下端口设置自动限速并重设其限速状态？"
                                           + "、".join(map(str, sorted(ports)))):
         return
