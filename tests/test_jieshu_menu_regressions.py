@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
 import runpy
+import shutil
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -61,6 +63,17 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(script.call_args_list[0].args, ("jieshu-admin.sh", "white-list"))
         self.assertEqual(script.call_args_list[1].args, ("jieshu-admin.sh", "white-del", "--all"))
         self.assertEqual(script.call_args_list[1].kwargs["env"]["JIESHU_WHITE_REMOVE_PORTS"], "40000,40002")
+
+    def test_bulk_whitelist_shell_forwards_all_flag(self):
+        bash = os.environ.get("JIESHU_TEST_BASH") or shutil.which("bash")
+        if not bash:
+            self.skipTest("bash is required to check the CLI dispatch")
+        admin = Path(__file__).resolve().parents[1] / "jieshu-admin.sh"
+        probe = 'python3() { [[ "$1" == -c && "$3" == --all && $# == 3 ]]; }; export -f python3; bash "$1" white-del --all'
+        result = subprocess.run([bash, "--noprofile", "--norc", "-c", probe, "_", str(admin)],
+                                env={**os.environ, "JIESHU_RULE_OWNER": "a"*32},
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
