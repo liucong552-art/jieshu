@@ -270,26 +270,63 @@ def snapshot(api, *, check_wg=True):
     return now, nodes
 
 
+def char_width(char):
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
 def display_width(value):
-    return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-               for ch in value)
+    return sum(map(char_width, value))
+
+
+def terminal_width():
+    return shutil.get_terminal_size(fallback=(120, 24)).columns
+
+
+def wrap_line(value, width):
+    lines = []
+    while display_width(value) > width:
+        used = 0
+        for cut, char in enumerate(value):
+            used += char_width(char)
+            if used > width:
+                break
+        space = value.rfind(" ", 0, cut + 1)
+        # Keep space-separated values together when a whole value fits a line.
+        if space > 0:
+            cut = space
+        lines.append(value[:cut].rstrip())
+        value = value[cut:].lstrip()
+    lines.append(value)
+    return lines
+
+
+def table_widths(cells):
+    return [max(2, max(display_width(line) for cell in column for line in cell)) for column in zip(*cells)]
 
 
 def render_table(headers, rows, *, right=()):
     if not rows:
         return
     cells = [[value.split("\n") for value in row] for row in (headers, *rows)]
-    widths = [max(display_width(line) for cell in column for line in cell) for column in zip(*cells)]
-    # Start each section with the port so narrow terminals keep the same row identity.
-    terminal = shutil.get_terminal_size(fallback=(120, 24)).columns
-    sections = [[0]]
-    used = widths[0] + 2
-    for i in range(1, len(headers)):
-        if len(sections[-1]) > 1 and used + widths[i] + 1 > terminal:
-            sections.append([0])
-            used = widths[0] + 2
-        sections[-1].append(i)
-        used += widths[i] + 1
+    widths = table_widths(cells)
+    available = max(terminal_width() - len(headers) - 1, len(headers) * 2)
+    preferred_minimum = min(8, available // len(headers))
+    minimums = [min(w, preferred_minimum) for w in widths]
+    if sum(widths) > available:
+        # Keep one frame and preserve every column. Wrap only the cells that
+        # need it, prioritizing room for columns that fit on one short line.
+        excess = sum(widths) - available
+        slack = [w - minimum for w, minimum in zip(widths, minimums)]
+        remaining_room = sum(slack)
+        for i, room in enumerate(slack):
+            if not excess:
+                break
+            shrink = (excess * room + remaining_room - 1) // remaining_room
+            widths[i] -= shrink
+            excess -= shrink
+            remaining_room -= room
 
     colored = sys.stdout.isatty() and os.environ.get("TERM") not in (None, "", "dumb") and "NO_COLOR" not in os.environ
 
@@ -299,29 +336,33 @@ def render_table(headers, rows, *, right=()):
         body = f"\x1b[{color}m{value}\x1b[0m" if color else value
         return spaces + body if i in right and not header else body + spaces
 
-    for section in sections:
-        if section is not sections[0]:
-            print()
-        bars = ["━" * widths[i] for i in section]
-        divide = "┣" + "╋".join(bars) + "┫"
-        print("┏" + "┳".join(bars) + "┓")
-        for row_number, row in enumerate(cells):
-            if row_number:
-                print(divide)
-            for line in range(max(len(row[i]) for i in section)):
-                print("┃" + "│".join(pad(row[i][line] if line < len(row[i]) else "", i, header=row_number == 0)
-                                     for i in section) + "┃")
-        print("┗" + "┻".join(bars) + "┛")
+    bars = ["━" * width for width in widths]
+    divide = "┣" + "╋".join(bars) + "┫"
+    print("┏" + "┳".join(bars) + "┓")
+    for row_number, row in enumerate(cells):
+        if row_number:
+            print(divide)
+        wrapped = [[part for line in cell for part in wrap_line(line, width)]
+                   for cell, width in zip(row, widths)]
+        for line in range(max(map(len, wrapped))):
+            print("┃" + "│".join(pad(cell[line] if line < len(cell) else "", i, header=row_number == 0)
+                                 for i, cell in enumerate(wrapped)) + "┃")
+    print("┗" + "┻".join(bars) + "┛")
+
+
+def rate_cell(value):
+    value = value.replace("上传", "上").replace("下载", "下").replace("Mbps", "")
+    return value.replace("降速保护", "保护").replace(" / ", "\n")
 
 
 def render(nodes):
-    rows = []
+    rows, compact = [], []
     wg_notes = []
     now = int(time.time())
     for n in nodes:
         port = n["port"]
         public = n.get("public", port)
-        label = port if public == port else f"{port}\n公网 {public}"
+        label = port if public == port else f"{port}\n公网\n{public}"
         unlimited = n["quota"] is None
         total, used, left = (("不限量", "—", "—") if unlimited else
                              tuple(amount(n[k]) for k in ("quota", "used", "left")))
@@ -348,12 +389,23 @@ def render(nodes):
         status = n["status"]
         if status == "运行中" and n.get("guard") in ("防护异常", "无法确认"):
             status += "\n" + n["guard"]
-        rows.append((label, n["label"], status, countdown(n["ttl"]), timestamp(n["expires"]).replace(" ", "\n"),
-                     quota_state, total, used, left, percent, slots, sticky,
-                     n["limit"].replace(" / ", "\n"), n["firewall"].replace("、", "\n"), wg))
-    render_table(("端口", "类型", "状态", "有效期", "到期时间\n北京时间", "配额", "总配额",
-                  "已用", "剩余", "用量%", "IP占位", "占位时长", "限速", "防火墙", "WG"),
-                 rows, right=(0, 6, 7, 8, 9, 10, 11))
+        ttl, expires = countdown(n["ttl"]), timestamp(n["expires"]).replace(" ", "\n")
+        speed = rate_cell(n["limit"])
+        firewall = n["firewall"].replace("、", "\n")
+        quota = quota_state if unlimited else f"{quota_state}\n总{total}\n用{used}\n余{left}\n{percent}"
+        guards = firewall if wg == "—" else f"{firewall}\nWG {wg}"
+        compact.append((label, f"{n['label']}\n{status}", f"{ttl}\n{expires}", quota,
+                        f"{slots}\n{sticky}", speed, guards))
+        rows.append((label, n["label"], status, ttl, expires, quota_state, total, used, left,
+                     percent, slots, sticky, speed, firewall, wg))
+    headers = ("端口", "类型", "状态", "有效期", "到期时间\n北京时间", "配额", "总配额", "已用",
+               "剩余", "用量%", "IP占位", "占位时长", "限速\nMbps", "防火墙", "WG")
+    widths = table_widths([[value.split("\n") for value in row] for row in (headers, *rows)])
+    if sum(widths) + len(widths) + 1 > terminal_width():
+        render_table(("端口", "类型\n状态", "有效期\n到期时间\n北京时间", "配额\n用量%", "IP占位\n占位时长",
+                      "限速\nMbps", "防火墙\nWG"), compact, right=(0,))
+    else:
+        render_table(headers, rows, right=(0, 6, 7, 8, 9, 10, 11))
     for note in wg_notes:
         print(note)
 
@@ -387,43 +439,90 @@ def reset_view(api, choose, select_port):
         print(f"未找到端口 {port}。" if port else "当前没有节点。")
 
 
-def limit_view(api, port=None):
-    raw = output(api, "portbw", "report", "--json")
-    try:
-        items = json.loads(raw) if raw else []
-        if raw is None or not isinstance(items, list):
-            raise ValueError
-        listeners = output(api, "ss", "-Hltnu")
-        listened = {line.split()[4].rsplit(":", 1)[-1] for line in (listeners or "").splitlines()
-                    if len(line.split()) > 4}
-        rows = []
-        for entry in items:
-            p = str(entry["port"])
-            if port is not None and p != str(port):
-                continue
-            policy, directions = entry["policy"], entry["directions"]
-            auto = policy.get("auto")
-            up, down = (directions[d] for d in ("up", "down"))
-            current = f"{up['target']/1e6:g}/{down['target']/1e6:g}"
-            base = policy["base"]
-            normal = f"{base['up']/1e6:g}/{base['down']/1e6:g}"
-            reduced = f"{auto['limit']['up']/1e6:g}/{auto['limit']['down']/1e6:g}" if auto else "—"
-            phase = "/".join(PHASES.get(d["phase"], d["phase"]) for d in (up, down))
-            tuning = (f"{auto['trigger_bp']/100:g}%", f"{auto['after']}s", f"{auto['hold']}s",
-                      f"{auto['cooldown']}s") if auto else ("—",) * 4
-            listening = "无法确认" if listeners is None else "是" if p in listened else "否"
-            healthy = "正常" if all(d["healthy"] for d in (up, down)) else "异常"
-            rows.append((p, "自动" if auto else "静态", current, normal, reduced, phase,
-                         *tuning, listening, healthy))
-    except (KeyError, TypeError, ValueError):
-        api.run("portbw", "report")
-        return
-    if not rows:
-        print("未找到此端口的限速策略。" if port is not None else "暂无限速策略。")
-        return
+def render_limit_status(items):
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    now = time.clock_gettime(clock) if clock is not None else None
+    rows, notes = [], []
+    for entry in items:
+        for key, direction in (("up", "上传"), ("down", "下载")):
+            view = entry["directions"][key]
+            phase = view["phase"]
+            deadline = view.get("until")
+            waiting = f"{max(0, deadline - now):.0f}s" if (
+                deadline is not None and now is not None and phase in ("hold", "cooldown")) else "—"
+            sample, average = view.get("mbps"), view.get("window_mbps")
+            rows.append((str(entry["port"]), direction, f"{view['target']/1e6:g}",
+                         PHASES.get(phase, phase), f"{sample:g}" if sample is not None else "—",
+                         f"{average:g}" if average is not None else "—", f"{view.get('seconds', 0):g}s",
+                         waiting, str(view.get("drops", 0)), "正常" if view["healthy"] else "异常"))
+            if view.get("error"):
+                notes.append(f"{entry['port']} {direction}：{view['error']}")
+    print("速率单位 Mbps")
+    render_table(("端口", "方向", "生效限速", "阶段", "实时速率", "窗口均速", "累计时间", "剩余保护/冷却",
+                  "丢包", "内核"), rows, right=(0, 2, 4, 5, 6, 7, 8))
+    for note in notes:
+        print(note)
+
+
+def render_limit_summary(api, items):
+    listeners = output(api, "ss", "-Hltnu")
+    listened = {line.split()[4].rsplit(":", 1)[-1] for line in (listeners or "").splitlines()
+                if len(line.split()) > 4}
+    rows = []
+    for entry in items:
+        p = str(entry["port"])
+        policy, directions = entry["policy"], entry["directions"]
+        auto = policy.get("auto")
+        up, down = directions["up"], directions["down"]
+        current = f"{up['target']/1e6:g}/{down['target']/1e6:g}"
+        base = policy["base"]
+        normal = f"{base['up']/1e6:g}/{base['down']/1e6:g}"
+        reduced = f"{auto['limit']['up']/1e6:g}/{auto['limit']['down']/1e6:g}" if auto else "—"
+        phase = "/".join(PHASES.get(d["phase"], d["phase"]) for d in (up, down))
+        tuning = (f"{auto['trigger_bp']/100:g}%", f"{auto['after']}s", f"{auto['hold']}s",
+                  f"{auto['cooldown']}s") if auto else ("—",) * 4
+        listening = "无法确认" if listeners is None else "是" if p in listened else "否"
+        healthy = "正常" if all(d["healthy"] for d in (up, down)) else "异常"
+        rows.append((p, "自动" if auto else "静态", current, normal, reduced, phase,
+                     *tuning, listening, healthy))
     print("单位 Mbps（上传/下载）")
-    render_table(("端口", "模式", "当前", "基础", "降速", "阶段", "阈值", "持续", "保护", "冷却", "监听", "内核"),
-                 rows, right=(0, 2, 3, 4, 6, 7, 8, 9))
+    render_table(("端口", "模式", "当前", "基础", "降速", "阶段", "阈值", "持续", "保护",
+                  "冷却", "监听", "内核"), rows, right=(0, 2, 3, 4, 6, 7, 8, 9))
+
+
+def limit_view(api, port=None, *, detailed=False, audit=False):
+    command = ("portbw", "audit") if audit else (
+        ("portbw", "report") if port is None else ("portbw", "show", port))
+    result = api.run(*command, "--json", capture=True, check=False)
+    stderr = result.stderr.strip()
+    if not result.stdout.strip():
+        if result.returncode == 2 and "--json" in stderr:
+            # The standalone legacy command has its own report presentation.
+            fallback = api.run(*command, check=False)
+            return fallback.returncode == 0
+        print(stderr or "无法读取限速状态。")
+        return False
+    try:
+        items = json.loads(result.stdout)
+        if not isinstance(items, list):
+            raise ValueError
+        if not items:
+            print("暂无限速策略。" if port is None else f"端口 {port} 暂无限速策略。")
+        elif detailed or audit:
+            render_limit_status(items)
+        else:
+            render_limit_summary(api, items)
+    except (KeyError, TypeError, ValueError):
+        print("限速查询返回了无法识别的数据。" + (f" {stderr}" if stderr else ""))
+        return False
+    if audit:
+        if result.returncode == 0:
+            print("限速内核校验通过。")
+        else:
+            print("限速内核校验失败，请查看上方详情。")
+    elif result.returncode and stderr:
+        print(stderr)
+    return result.returncode == 0
 
 
 def diagnose(app, api):

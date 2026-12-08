@@ -318,12 +318,13 @@ def limit_history(api, port=None):
     api.run(*args, env={"TZ": "Asia/Shanghai"}, check=False)
 
 
-def live_limit(api, port):
+def live_limit(api, port, view):
     print("实时刷新当前速率、采样和计时，按 Ctrl+C 返回。")
     try:
         while True:
             print(time.strftime("%H:%M:%S"))
-            api.run("portbw", "auto", "status", port)
+            if not view(api, port, detailed=True):
+                return
             time.sleep(2)
     except KeyboardInterrupt:
         print()
@@ -374,8 +375,18 @@ def limiter(app, api, selected_port=None, *, owned=True, owner=None):
     action = choose("端口限速", actions)
     if not action:
         return
-    if action == "report":
-        runpy.run_path(str(app.source / "jieshu-views.py"))["limit_view"](api, selected_port)
+    if action in ("report", "audit", "auto-status", "live"):
+        view = runpy.run_path(str(app.source / "jieshu-views.py"))["limit_view"]
+        if action == "audit":
+            view(api, audit=True)
+        elif action == "report":
+            view(api, selected_port)
+        else:
+            port = selected_port or integer(api, "限制的本机端口", 1, 65535)
+            if action == "live":
+                live_limit(api, port, view)
+            else:
+                view(api, port, detailed=True)
         return
     if action == "logs":
         port = selected_port or integer(api, "输入本机端口（留空查询全部）", 1, 65535, optional=True)
@@ -384,17 +395,7 @@ def limiter(app, api, selected_port=None, *, owned=True, owner=None):
     if action == "batch":
         batch_limit(app, api)
         return
-    if action == "audit":
-        result = api.run("portbw", "audit", check=False)
-        print("限速内核校验通过。" if result.returncode == 0 else "限速内核校验失败，请查看上方详情。")
-        return
     p = selected_port or integer(api, "限制的本机端口", 1, 65535)
-    if action == "auto-status":
-        api.run("portbw", "auto", "status", p)
-        return
-    if action == "live":
-        live_limit(api, p)
-        return
     if action in ("set", "auto", "up", "down"):
         if action == "set":
             args = ["portbw", "set", p, decimal(api, "上传 Mbps"), decimal(api, "下载 Mbps")]

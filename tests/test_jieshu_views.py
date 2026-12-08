@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import runpy
 import unittest
+from types import SimpleNamespace
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
@@ -49,12 +50,14 @@ class ViewTests(unittest.TestCase):
                      used=1024, left=0)
         small = dict(socks, port="41001", public="41001", quota=2 * 1024**3,
                      used=3 * 1024, left=2 * 1024**3 - 3 * 1024)
-        for width in (70, 80, 118, 180):
+        for width in (70, 80, 100, 118, 180):
             with self.subTest(width=width):
                 rendered = self.capture(lambda: VIEWS["render"]([main, nat, socks, small]), width=width)
                 self.assert_aligned(rendered, width)
-                for value in ("SOCKS5", "WG-NAT", "公网 42000", "北京时间", "4.00 GiB", "1.00 MiB",
-                              "用量%", "0.02%", "0.0001%", "1/2", "120s", "用尽", "已封禁", "下载18Mbps",
+                self.assertEqual(rendered.count("┏"), 1)
+                self.assertEqual(rendered.count("┗"), 1)
+                for value in ("SOCKS5", "WG-NAT", "公网", "42000", "北京时间", "4.00 GiB", "1.00 MiB",
+                              "用量%", "0.02%", "0.0001%", "1/2", "120s", "用尽", "已封禁", "下18",
                               "标记路由异常", "清理宽限剩余"):
                     self.assertIn(value, rendered)
 
@@ -101,20 +104,42 @@ class ViewTests(unittest.TestCase):
                              ("firewall", "封禁未加载"), ("firewall", "白名单未加载"), ("wg", "故障")):
             self.assertTrue(VIEWS["abnormal"](dict(node, **{field: value})))
 
-    def test_limit_table_preserves_rates_and_protection_fields(self):
-        def test_output(_api, *command):
+    def limit_api(self, audit_status=0):
+        auto = dict(limit=dict(up=18_000_000, down=15_000_000), trigger_bp=10000,
+                    after=45, hold=120, cooldown=30)
+        entries = [dict(port=43018, policy=dict(base=dict(up=40_000_000, down=40_000_000), auto=auto),
+                        directions=dict(up=dict(target=18_000_000, phase="hold", healthy=True,
+                                               mbps=16.4, window_mbps=14.2, seconds=10, drops=6),
+                                        down=dict(target=40_000_000, phase="monitor", healthy=False,
+                                                  error="缺少队列")))]
+        def run(*command, **kwargs):
             if command[0] == "ss":
                 return "tcp LISTEN 0 4096 *:43018 *:*"
-            auto = dict(limit=dict(up=18_000_000, down=15_000_000), trigger_bp=10000,
-                        after=45, hold=120, cooldown=30)
-            return json.dumps([dict(port=43018, policy=dict(base=dict(up=40_000_000, down=40_000_000), auto=auto),
-                                    directions=dict(up=dict(target=18_000_000, phase="hold", healthy=True),
-                                                    down=dict(target=40_000_000, phase="monitor", healthy=False)))])
-        with patch.dict(VIEWS["limit_view"].__globals__, {"output": test_output}):
-            rendered = self.capture(lambda: VIEWS["limit_view"](None), width=80)
+            self.assertTrue(kwargs["capture"])
+            self.assertFalse(kwargs["check"])
+            self.assertEqual(command[-1], "--json")
+            return SimpleNamespace(stdout=json.dumps(entries), stderr="", returncode=audit_status)
+        return SimpleNamespace(run=run, Failure=ValueError)
+
+    def test_limit_summary_preserves_rates_and_protection_fields(self):
+        rendered = self.capture(lambda: VIEWS["limit_view"](self.limit_api()), width=80)
         self.assert_aligned(rendered, 80)
-        for field in ("18/40", "40/40", "18/15", "100%", "45s", "120s", "30s", "降速保护/监测", "异常"):
+        self.assertEqual(rendered.count("┏"), 1)
+        for field in ("18/40", "40/40", "18/15", "100%", "45s", "120s", "30s", "异常"):
             self.assertIn(field, rendered)
+
+    def test_limit_detail_and_failed_audit_still_render_telemetry_table(self):
+        for audit in (False, True):
+            with self.subTest(audit=audit):
+                rendered = self.capture(lambda: self.assertEqual(
+                    VIEWS["limit_view"](self.limit_api(int(audit)), "43018", detailed=not audit, audit=audit),
+                    not audit), width=80)
+                self.assert_aligned(rendered, 80)
+                self.assertEqual(rendered.count("┏"), 1)
+                for field in ("上传", "下载", "16.4", "14.2", "10s", "丢包", "缺少队列", "异常"):
+                    self.assertIn(field, rendered)
+                if audit:
+                    self.assertIn("限速内核校验失败", rendered)
 
 
 if __name__ == "__main__":

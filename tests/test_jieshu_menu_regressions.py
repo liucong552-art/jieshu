@@ -75,6 +75,33 @@ class MenuTests(unittest.TestCase):
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_limit_menu_routes_reports_details_and_audit_to_tables(self):
+        api = SimpleNamespace(run=Mock())
+        app = SimpleNamespace(source=Path("/release"))
+        cases = [("report", "43018", (api, "43018"), {}),
+                 ("auto-status", "43018", (api, "43018"), {"detailed": True}),
+                 ("audit", None, (api,), {"audit": True})]
+        for action, port, expected, kwargs in cases:
+            with self.subTest(action=action):
+                view = Mock()
+                loader = SimpleNamespace(run_path=Mock(return_value={"limit_view": view}))
+                with patch.dict(MENU["limiter"].__globals__, {"choose": lambda *_: action, "runpy": loader}):
+                    MENU["limiter"](app, api, port)
+                view.assert_called_once_with(*expected, **kwargs)
+        api.run.assert_not_called()
+
+    def test_live_limit_uses_table_and_interrupt_returns(self):
+        api = SimpleNamespace(run=Mock())
+        view = Mock(return_value=True)
+        loader = SimpleNamespace(run_path=Mock(return_value={"limit_view": view}))
+        clock = SimpleNamespace(strftime=lambda *_: "12:00:00", sleep=Mock(side_effect=KeyboardInterrupt))
+        with patch.dict(MENU["limiter"].__globals__, {
+            "choose": lambda *_: "live", "runpy": loader, "time": clock,
+        }):
+            MENU["limiter"](SimpleNamespace(source=Path("/release")), api, "43018")
+        view.assert_called_once_with(api, "43018", detailed=True)
+        api.run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
