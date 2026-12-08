@@ -34,6 +34,26 @@ class PeerRecoveryTests(unittest.TestCase):
             wg.validate_peers({"first": dict(key="a", allowed="10.66.66.3/32"),
                                "second": dict(key="b", allowed="10.66.66.3/32")}, "exit")
 
+    def test_initial_assignment_only_changes_empty_vps(self):
+        self.interface.name = "wg-unit-test"
+        self.interface.device.return_value = False
+        desired = ipaddress.IPv4Interface("10.66.66.3/24")
+        state = {"address": "10.66.66.1/24", "peers": {}, "maintenance": False}
+        with patch.object(wg, "output", return_value="[]"):
+            wg.assign_initial_address(self.interface, state, desired)
+        self.assertEqual(state["address"], "10.66.66.3/24")
+        self.assertEqual(state["initial_address_from"], "10.66.66.1/24")
+        state["peers"]["gateway"] = self.peer
+        with self.assertRaises(wg.ConfigError):
+            wg.assign_initial_address(self.interface, state, ipaddress.IPv4Interface("10.66.66.4/24"))
+
+    def test_backfill_contains_all_parameters_and_optional_receiver_refresh(self):
+        key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+        command = wg.backfill_command(key, "10.66.66.3/24", "nat.example.net:51830")
+        self.assertNotIn("\n", command)
+        self.assertIn("jieshu-wg-auto-backfill-v1", command)
+        self.assertTrue(command.endswith(f"wg_nat_set_peer.sh '{key}' '10.66.66.3/24' 'nat.example.net:51830' )"))
+
     def test_peer_must_be_an_address_in_exit_pool(self):
         key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
         for ip in ("10.66.66.2/32", "10.66.66.255/32", "10.77.77.3/32"):

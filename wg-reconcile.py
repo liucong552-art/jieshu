@@ -676,7 +676,7 @@ def assign_initial_address(interface, state, desired):
     """Repair only the peer-less VPS placeholders produced by older installers."""
     if state["peers"] or state["maintenance"] or (interface.device() and interface.wg("peers")):
         raise ConfigError("address change requires a coordinated interface reconfiguration")
-    if desired.prefixlen != 24 or desired.ip in (desired.network.network_address, desired.network.broadcast_address):
+    if desired.network.prefixlen != 24 or desired.ip in (desired.network.network_address, desired.network.broadcast_address):
         raise ConfigError("NAT must assign a host address in a /24")
     for path in Path("/var/lib/vless-reality/temp").glob("*.env"):
         meta = fields(read_secure(path))
