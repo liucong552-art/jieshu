@@ -453,9 +453,10 @@ class Deployment:
                 time.sleep(4)
         raise Failure("仍在等待 WG-NAT 握手或出网通过。修复后原样重复第 2 条命令。")
 
-    def status(self):
+    def status(self, render=None):
         versions = read(self.versions)
         pending = read(self.pending)
+        rows = []
         print(f"\njieshu 提交 {self.ref}")
         for name, (label, _, _) in COMPONENTS.items():
             if installed(name):
@@ -464,7 +465,15 @@ class Deployment:
                         "wg-vps": "wg-quick@wg-nat.service", "vless-traffic": "vless-traffic.timer",
                         "socks5-traffic": "socks5-traffic.timer", "portbw": "portbw-tbf.service"}.get(name)
                 status = ("运行中" if unit_active(unit) else "未运行或待配置") if unit else "已安装"
-                print(f"  {label}  {status}  {revision or '独立安装'}")
+                rows.append((label, status, revision or "独立安装"))
+        if render:
+            if rows:
+                render(("组件", "状态", "安装版本"), rows)
+            else:
+                print("尚未安装组件。")
+        else:
+            for row in rows:
+                print("  " + "  ".join(row))
         if pending:
             print(f"  有待续办计划  {pending['ref'][:12]}  "
                   + ("等待 WG 回填" if pending["wait_wg"] else "可继续安装"))

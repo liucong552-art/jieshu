@@ -25,6 +25,7 @@ class PeerRecoveryTests(unittest.TestCase):
 
     def test_json_status_collects_handshakes_once_and_excludes_preshared_keys(self):
         self.interface.name = "wg-exit"
+        self.interface.device.return_value = True
         peer = dict(self.peer, allowed="10.66.66.3/32", psk="sensitive")
         self.interface.state.return_value = dict(peers={"lab": peer}, role="exit",
                                                  address="10.66.66.2/24", maintenance=False)

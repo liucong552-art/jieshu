@@ -486,8 +486,9 @@ def follow_endpoint(interface, peer, status, confirmed, candidates, endpoint, st
 
 def probe(interface, target):
     try:
-        return run("ping", "-n", "-q", "-c", "1", "-w", "1", "-I", interface.name, target,
-                   check=False, timeout=2).returncode == 0
+        code = run("ping", "-n", "-q", "-c", "1", "-w", "1", "-I", interface.name, target,
+                   check=False, timeout=2).returncode
+        return {0: True, 1: False}.get(code)
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
 

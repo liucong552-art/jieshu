@@ -246,11 +246,11 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
         if api.installed("socks5"):
             rows.append(("从 SOCKS5 成功访问历史创建白名单", "white-history"))
         rows.append(("批量解除全部来源白名单", "white-clear"))
-    operation = choose("防火墙限制", rows)
+    operation = choose("访问限制", rows)
     if operation == "white-clear":
         report = app.script("jieshu-admin.sh", "white-list", capture=True)
-        ports = re.findall(r"(?m)^【端口 ([0-9]+)】", report)
-        print(report)
+        view = runpy.run_path(str(Path(__file__).with_name("jieshu-views.py")))["firewall_view"]
+        ports = dict.fromkeys(view(report, "white-list"))
         if ports and field("这些端口将不再限制来源 IP。输入 全部 确认") == "全部":
             app.script("jieshu-admin.sh", "white-del", "--all", env={"JIESHU_WHITE_REMOVE_PORTS": ",".join(ports)})
         return
@@ -260,7 +260,9 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
     if not operation:
         return
     if operation.endswith("-list"):
-        app.script("jieshu-admin.sh", operation)
+        report = app.script("jieshu-admin.sh", operation, capture=True)
+        view = runpy.run_path(str(Path(__file__).with_name("jieshu-views.py")))["firewall_view"]
+        view(report, operation, selected_port)
         return
     p = selected_port or integer(api, "本机监听端口（请核对，尤其是 SSH 端口）", 1, 65535)
     env = {"PORT": p, "P": p}
@@ -457,8 +459,8 @@ def node_action(app, api, node):
     actions = [("查看详情", "show"), ("查看连接链接", "link"),
                ("设置总配额并清零", "quota"), ("取消配额", "quota-del"),
                ("查询 IP 限制或占位", "ips"), ("设置 IP 限制", "ip-set"),
-               ("取消 IP 限制", "ip-del"), ("实时 TCP 连接", "connections"), ("查看节点运行日志", "logs"),
-               ("防火墙限制", "firewall")]
+               ("取消 IP 限制", "ip-del"), ("查看当前 TCP 连接", "connections"), ("查看节点运行日志", "logs"),
+               ("访问限制", "firewall")]
     if api.installed("socks5-traffic" if socks else "vless-traffic"):
         actions.append(("每日流量", "traffic"))
     if socks or api.installed("vless-abuse"):
@@ -477,7 +479,8 @@ def node_action(app, api, node):
         print("节点实例已变化，请从总览重新选择。")
         return False
     if action == "connections":
-        execute("ss", "-Htn", "state", "established", f"( sport = :{p} )")
+        report = execute("ss", "-Htn", "state", "established", f"( sport = :{p} )", capture=True)
+        runpy.run_path(str(app.source / "jieshu-views.py"))["tcp_connections"](report, p)
     elif action == "logs":
         unit = f"socks5-@{name}.service" if socks else "xray.service" if node["main"] else f"{name}.service"
         count = integer(api, "最近日志行数", 1, 1000, default="80")
@@ -684,7 +687,8 @@ def wg_action(api, views, interface, action):
     elif action == "reconcile" and api.confirm("立即检查并尝试恢复此接口？"):
         api.run("jieshu-wg", action, interface)
     elif action == "logs":
-        api.run("journalctl", "--no-pager", "-u", f"jieshu-wg-reconcile@{interface}.service", "-n", "80")
+        api.run("journalctl", "--no-pager", "-u", f"jieshu-wg-reconcile@{interface}.service", "-n", "80",
+                "-o", "short-iso", env={"TZ": "Asia/Shanghai"})
     elif action in ("on", "off"):
         label = "暂停自动恢复" if action == "on" else "恢复自动维护"
         if api.confirm(f"{interface} {label}？"):
@@ -761,7 +765,7 @@ def menu(app, api):
             if action == "install":
                 installation(app, api)
             elif action == "status":
-                app.status()
+                app.status(views["render_table"])
             elif action == "update":
                 app.script("jieshu.sh", "update-plan")
             elif action == "resume":

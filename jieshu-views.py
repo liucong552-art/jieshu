@@ -408,6 +408,50 @@ def wg_probe_status(peer, result=None):
     render_table(headers, [row])
 
 
+def firewall_view(report, action, port=None):
+    rows = []
+    if action == "pause-list":
+        headers = ("端口", "TCP 封禁", "UDP 封禁", "状态")
+        for number, tcp, udp in re.findall(r"(?m)^端口: (\d+)\nTCP : (YES|NO)\nUDP : (YES|NO)$", report):
+            state = "完整封禁" if tcp == udp == "YES" else "规则不完整"
+            rows.append((number, "已封禁" if tcp == "YES" else "未封禁",
+                         "已封禁" if udp == "YES" else "未封禁", state))
+    else:
+        blocks = re.split(r"(?m)^【端口 (\d+)】", report)[1:]
+        if action == "black-list":
+            headers = ("端口", "来源地址", "类型")
+            for number, block in zip(blocks[::2], blocks[1::2]):
+                entries = re.findall(r"(?m)^ +([\d./]+) +(整个网段|单独IP)$", block)
+                rows.extend((number, address, kind) for address, kind in entries)
+        else:
+            headers = ("端口", "状态", "开机恢复", "协议", "允许的 IPv4", "允许的 IPv6")
+            for number, block in zip(blocks[::2], blocks[1::2]):
+                info = re.match(r" ([^\n|]+) \| 开机恢复：([^\n]+)", block)
+                if info is None:
+                    rows.append((number, "无法确认", "—", "—", "—", "—"))
+                    continue
+                values = dict(re.findall(r"(?m)^((?:TCP|UDP) IPv[46])：([^\n]*)", block))
+                protocols = dict.fromkeys(key.split()[0] for key in values)
+                for protocol in protocols or ("—",):
+                    rows.append((number, *info.groups(), protocol,
+                                 *(values.get(f"{protocol} IPv{version}", "—") for version in (4, 6))))
+    visible = [row for row in rows if port is None or row[0] == port]
+    if visible:
+        render_table(headers, visible, right=(0,))
+    else:
+        print(f"端口 {port} 无此类访问限制。" if port else "当前无此类访问限制。")
+    return [row[0] for row in rows]
+
+
+def tcp_connections(report, port):
+    rows = [tuple(fields[-4:]) for line in report.splitlines()
+            if len(fields := line.split()) >= 4]
+    if rows:
+        render_table(("接收队列", "发送队列", "本机地址", "对端地址"), rows, right=(0, 1))
+    else:
+        print(f"端口 {port} 当前没有已建立的 TCP 连接。")
+
+
 def render(nodes):
     rows, compact = [], []
     wg_notes = []

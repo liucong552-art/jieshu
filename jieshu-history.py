@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import runpy
 import subprocess
+import runpy
 import time
 
 NODES = Path("/var/lib/socks5-manager/nodes")
@@ -146,24 +147,27 @@ def apply_row(app, api, row):
 
 def menu(app, api, day_prompt):
     days = int(day_prompt(api, "查询最近多少天", 1, 90, default="90"))
-    start, end, rows = scan(api, days)
-    bj = time.strftime
+    _, _, rows = scan(api, days)
+    views = runpy.run_path(str(app.source / "jieshu-views.py"))
+    when = views["timestamp"]
     print(f"请求窗口 {days} 天 · 只采用可确认归属的留存记录。")
     print("显示的首末时间是观察到的访问记录，journald 轮替或限流可能留下未覆盖的时段。")
     eligible = {}
+    preview = []
     for row in rows:
-        port = row["port"]
-        when = lambda stamp: bj("%Y-%m-%d %H:%M:%S", time.gmtime(stamp+8*3600)) if stamp else "—"
+        port = str(row["port"])
         if row["exists"]:
-            print(f"{port}  跳过：已有运行白名单、持久化或恢复配置")
+            preview.append((port, "—", "—", "已有白名单配置"))
             continue
-        print(f"{port}  成功 {row['ok']} · 失败 {row['fail']} · 未确认归属 {row['unattributed']}")
-        print(f"    匹配记录（北京时间） {when(row['first'])} 至 {when(row['last'])}")
+        counts = f"成功 {row['ok']}\n失败 {row['fail']}\n未确认 {row['unattributed']}"
+        window = f"首 {when(row['first'])}\n末 {when(row['last'])}"
         if row["error"] or not row["ips"]:
-            print("    跳过：" + (row["error"] or "无确认的成功公网 IPv4"))
-            continue
-        print("    待加入 IPv4：" + "、".join(sorted(row["ips"], key=ipaddress.IPv4Address)))
-        eligible[str(port)] = row
+            result = row["error"] or "无确认的成功公网 IPv4"
+        else:
+            result = "\n".join(sorted(row["ips"], key=ipaddress.IPv4Address))
+            eligible[port] = row
+        preview.append((port, counts, window, result))
+    views["render_table"](("端口", "访问记录", "首末记录\n北京时间", "待加入 IPv4 / 跳过原因"), preview, right=(0,))
     if not eligible:
         print("没有可创建的白名单。")
         return
