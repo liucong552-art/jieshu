@@ -18,10 +18,14 @@ VLESS_QUERY = Path("/usr/local/lib/vless-reality/quota-query.py")
 SOCKS_CORE = Path("/usr/local/lib/socks5-manager/socks5.py")
 D30 = 30 * 86400
 PHASES = {"monitor": "监测", "hold": "降速保护", "cooldown": "冷却", "static": "静态"}
+WG_REPAIR = {"apply_failed": "配置应用失败", "endpoint_unresolved": "目标解析失败",
+             "awaiting_handshake": "等待对端回应", "waiting_for_peer": "等待对端连接"}
 STATUS_COLORS = {
     "运行中": 32, "正常": 32, "配置异常": 31, "服务或监听异常": 31, "异常": 31,
     "已到期": 31, "已封禁": 31, "待恢复": 33, "用尽": 31, "清理中": 33,
     "无法确认": 33, "白名单未加载": 33, "封禁未加载": 33, "防护异常": 31, "到点待执行": 33, "等待重置": 32,
+    "近期已握手": 32, "握手已久": 33, "尚未握手": 33, "接口未运行": 31, "尚未加载": 33,
+    "未收到响应": 33, "探测成功": 32,
 }
 
 
@@ -355,6 +359,55 @@ def rate_cell(value):
     return value.replace("降速保护", "保护").replace(" / ", "\n")
 
 
+def render_wg(snapshot, peers, *, numbered=False):
+    if not peers:
+        print("当前没有已登记的 Peer。")
+        return
+    exit_side = snapshot["role"] == "exit"
+    address_label = "隧道 IP" if exit_side else "允许网段"
+    server_label = "接入服务器" if exit_side else "出口"
+    rows = []
+    for peer in peers:
+        if not snapshot["live"]:
+            status = "接口未运行"
+        elif not peer["loaded"]:
+            status = "尚未加载"
+        elif peer["fresh"]:
+            status = "近期已握手"
+        elif peer["age"] is not None:
+            status = "握手已久"
+        else:
+            status = "尚未握手" if not peer["handshake"] else "握手时间异常"
+        if snapshot["live"] and not peer["fresh"] and peer["repair"] in WG_REPAIR:
+            status += "\n" + WG_REPAIR[peer["repair"]]
+        target = f"{peer['host']}:{peer['port']}" if peer["host"] else "由对端发起"
+        actual = "—" if peer["actual"] == "(none)" else peer["actual"]
+        name = peer["name"] if exit_side else "NAT 网关"
+        last = timestamp(peer["handshake"]).replace(" ", "\n")
+        rows.append((name, peer["allowed"], target, actual, status, last, countdown(peer["age"])))
+    headers = (server_label, address_label, "目标 Endpoint", "实际 Endpoint", "连接状态",
+               "最近握手\n北京时间", "距上次握手")
+    if terminal_width() < 105:
+        headers = (f"{server_label}\n{address_label}", "Endpoint\n目标 / 实际",
+                   "连接状态", "最近握手\n北京时间\n距上次握手")
+        rows = [(f"{name}\n{address}", f"{target}\n{actual}", status, f"{last}\n{age}前" if age != "—" else last)
+                for name, address, target, actual, status, last, age in rows]
+    if numbered:
+        headers = ("序号", *headers)
+        rows = [(str(number), *row) for number, row in enumerate(rows, 1)]
+    render_table(headers, rows, right=(0,) if numbered else ())
+
+
+def wg_probe_status(peer, result=None):
+    labels = {True: "探测成功", False: "未收到响应", None: "无法确认"}
+    headers = ("接入服务器", "隧道 IP", "定时探测")
+    row = (peer["name"], peer["allowed"], "已开启" if peer["probe"] else "已关闭")
+    if result is not None:
+        headers += ("本次探测",)
+        row += (labels[result["received"]],)
+    render_table(headers, [row])
+
+
 def render(nodes):
     rows, compact = [], []
     wg_notes = []
@@ -399,11 +452,11 @@ def render(nodes):
         rows.append((label, n["label"], status, ttl, expires, quota_state, total, used, left,
                      percent, slots, sticky, speed, firewall, wg))
     headers = ("端口", "类型", "状态", "有效期", "到期时间\n北京时间", "配额", "总配额", "已用",
-               "剩余", "用量%", "IP占位", "占位时长", "限速\nMbps", "防火墙", "WG")
+               "剩余", "用量%", "IP占位", "占位时长", "限速\nMbps", "访问限制", "WG")
     widths = table_widths([[value.split("\n") for value in row] for row in (headers, *rows)])
     if sum(widths) + len(widths) + 1 > terminal_width():
         render_table(("端口", "类型\n状态", "有效期\n到期时间\n北京时间", "配额\n用量%", "IP占位\n占位时长",
-                      "限速\nMbps", "防火墙\nWG"), compact, right=(0,))
+                      "限速\nMbps", "访问限制\nWG"), compact, right=(0,))
     else:
         render_table(headers, rows, right=(0, 6, 7, 8, 9, 10, 11))
     for note in wg_notes:

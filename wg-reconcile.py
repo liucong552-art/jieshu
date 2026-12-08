@@ -486,10 +486,10 @@ def follow_endpoint(interface, peer, status, confirmed, candidates, endpoint, st
 
 def probe(interface, target):
     try:
-        run("ping", "-n", "-q", "-c", "1", "-w", "1", "-I", interface.name, target,
-            check=False, timeout=2)
+        return run("ping", "-n", "-q", "-c", "1", "-w", "1", "-I", interface.name, target,
+                   check=False, timeout=2).returncode == 0
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
+        return None
 
 
 def probe_peers(interface, state, transient, endpoints):
@@ -720,19 +720,26 @@ def finish_initial_address(interface, state):
     write_json(interface.state_path, state)
 
 
+def check_selected_peer(peer, args):
+    expected = getattr(args, "expect_key", None)
+    if expected is not None and (peer is None or peer["key"] != expected):
+        raise ConfigError("Peer 已被替换或删除，请重新选择。")
+
+
 def change_peer(interface, args):
     current = interface.state()
     node_lock = vless_temp_lock() if args.action == "gateway" else nullcontext()
     with node_lock, interface.lock(current["role"], wait=15):
         state = interface.state()
-        finish_initial_address(interface, state)
-        previous = deepcopy(state)
         peers = state["peers"]
         role = state["role"]
-        address = ipaddress.IPv4Interface(state["address"])
-        cfg = settings(interface)
         name = "gateway" if args.action == "gateway" else validate_name(args.name)
         old = peers.get(name)
+        check_selected_peer(old, args)
+        finish_initial_address(interface, state)
+        previous = deepcopy(state)
+        address = ipaddress.IPv4Interface(state["address"])
+        cfg = settings(interface)
         enrollment_request = getattr(args, "enroll", False)
         backfill_endpoint = "-"
         if interface.device():
@@ -835,10 +842,13 @@ def peer_probe_command(interface, args):
         state = interface.state()
         if state["role"] != "exit" or name not in state["peers"]:
             raise ConfigError("unknown exit peer")
+        peer = state["peers"][name]
+        check_selected_peer(peer, args)
         disabled = set(state.get("probe_disabled", []))
+        received = None
         if args.mode == "once":
             interface.verify_owner(state)
-            probe(interface, state["peers"][name]["allowed"].split("/")[0])
+            received = probe(interface, peer["allowed"].split("/")[0])
         elif args.mode in ("enable", "disable"):
             if args.mode == "enable":
                 disabled.discard(name)
@@ -846,7 +856,10 @@ def peer_probe_command(interface, args):
                 disabled.add(name)
             state["probe_disabled"] = sorted(disabled)
             write_json(interface.state_path, state)
-        print(f"{name} probe={'disabled' if name in disabled else 'enabled'}")
+        if args.json:
+            print(json.dumps({"enabled": name not in disabled, "received": received}))
+        else:
+            print(f"{name} probe={'disabled' if name in disabled else 'enabled'}")
 
 
 def legacy_config(interface):
@@ -936,11 +949,30 @@ def nat_proxy_config(source, target, mark):
     write_json(target, config, durable=False)
 
 
-def status(interface):
+def status(interface, *, as_json=False):
     state = interface.state()
     peer_states = read_json(interface.local_path, {}).get("peers", {}) if RUN.exists() else {}
-    endpoint = read_wg_map(interface, "endpoints") if interface.device() else {}
-    stamp = read_wg_map(interface, "latest-handshakes") if interface.device() else {}
+    live = interface.device()
+    if live and as_json:
+        interface.verify_owner(state)
+    endpoint = read_wg_map(interface, "endpoints") if live else {}
+    stamp = read_wg_map(interface, "latest-handshakes") if live else {}
+    if as_json:
+        now = int(time.time())
+        disabled = set(state.get("probe_disabled", []))
+        peers = []
+        for name, peer in sorted(state["peers"].items()):
+            key = peer["key"]
+            last = int(stamp.get(key, 0))
+            repair = peer_states.get(key, {}).get("state")
+            peers.append(dict(name=name, key=key, host=peer["host"], port=peer["port"],
+                              allowed=peer["allowed"], actual=endpoint.get(key, "(none)"),
+                              handshake=last, age=now - last if 0 < last <= now else None,
+                              fresh=is_fresh(last, now), loaded=key in stamp,
+                              repair=repair, probe=name not in disabled))
+        print(json.dumps(dict(interface=interface.name, role=state["role"], address=state["address"],
+                              maintenance=state["maintenance"], live=live, peers=peers)))
+        return
     print(f"{interface.name} {state['role']} address={state['address']} maintained={state['maintenance']}")
     for name, peer in sorted(state["peers"].items()):
         key = peer["key"]
@@ -972,6 +1004,10 @@ def main():
             command.add_argument("--no-repair", action="store_true")
         if action in ("add", "delete"):
             command.add_argument("name")
+        if action in ("add", "delete", "probe"):
+            command.add_argument("--expect-key", help=argparse.SUPPRESS)
+        if action in ("status", "probe"):
+            command.add_argument("--json", action="store_true")
         if action in ("add", "gateway"):
             command.add_argument("key")
             command.add_argument("--endpoint")
@@ -1008,7 +1044,7 @@ def main():
     elif args.action in ("add", "delete", "gateway"):
         change_peer(interface, args)
     elif args.action == "status":
-        status(interface)
+        status(interface, as_json=args.json)
     elif args.action == "ready":
         ready(interface, args)
     elif args.action == "probe":
