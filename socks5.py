@@ -105,6 +105,13 @@ def nodes():
     if len(set(ports))!=len(ports): raise Fail('节点使用相同监听端口，拒绝管理')
     return result
 
+def assert_selected_node(n):
+    expected = os.getenv("JIESHU_EXPECT_INSTANCE")
+    if expected and n["instance"] != expected:
+        raise Fail("原节点已更换，请重新选择")
+    return n
+
+
 def resolve_node(reference):
     """Public CLI accepts a managed local port or the legacy node ID.
 
@@ -118,8 +125,8 @@ def resolve_node(reference):
         if nodefile(reference).exists() and (not matches or matches[0]['id']!=reference):
             raise Fail(f'{reference} 同时可能是账号 ID 与端口；请使用非数字的账号 ID')
         if not matches:raise Fail(f'未找到本机 SOCKS5 监听端口 {port} 对应的账号；运行 socks5 list 查看端口')
-        return matches[0]
-    return node(reference)
+        return assert_selected_node(matches[0])
+    return assert_selected_node(node(reference))
 
 
 @contextlib.contextmanager

@@ -2170,6 +2170,15 @@ vr_write_meta() {
   fi
 }
 
+vr_assert_expected_owner() {
+  local meta="$1" current
+  [[ -n "${JIESHU_EXPECT_INSTANCE:-}" ]] || return 0
+  [[ -f "$meta" ]] || vr_die "原节点已不存在"
+  current="$(printf '%s\0%s\0%s' "$(vr_meta_get "$meta" TAG)" \
+       "$(vr_meta_get "$meta" CREATE_EPOCH)" "$(vr_meta_get "$meta" UUID)" | sha256sum)"
+  [[ "${current:0:32}" == "$JIESHU_EXPECT_INSTANCE" ]] || vr_die "原节点已更换，请重新选择"
+}
+
 vr_meta_commit_fields() {
   local file="$1" item key
   shift
@@ -4112,6 +4121,7 @@ vr_ensure_runtime_dirs
 vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
 export VR_TEMP_LOCK_HELD=1
 TEMP_META="$(vr_temp_meta_by_port "$PORT")"
+vr_assert_expected_owner "$TEMP_META"
 TEMP_TAG=""
 if [[ -n "$TEMP_META" ]]; then
   TEMP_TAG="$(vr_meta_get "$TEMP_META" TAG)"
@@ -4150,6 +4160,7 @@ vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "节点锁繁忙"
 export VR_TEMP_LOCK_HELD=1
 meta="$(vr_temp_meta_by_port "$PORT")"
 [[ -n "$meta" ]] || vr_die "未找到临时节点"
+vr_assert_expected_owner "$meta"
 [[ "$(vr_meta_get "$meta" DELETE_PENDING)" != 1 ]] || vr_die "节点正在删除"
 tag="$(vr_meta_get "$meta" TAG)"
 old="$(vr_meta_get "$meta" EXPIRE_EPOCH)"
@@ -4256,6 +4267,7 @@ vr_ensure_runtime_dirs
 vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
 export VR_TEMP_LOCK_HELD=1
 TEMP_META="$(vr_temp_meta_by_port "$PORT")"
+vr_assert_expected_owner "$TEMP_META"
 TEMP_TAG=""
 OLD_PQ_GIB=""
 OLD_PQ_LIMIT_BYTES=""
@@ -4698,6 +4710,7 @@ vr_pq_lock
 vr_il_lock
 
 PORT="$(vr_temp_port_from_any "$TAG" 2>/dev/null || true)"
+vr_assert_expected_owner "$META"
 cleanup_rc=0
 
 if (( FROM_STOP_POST == 1 )) && [[ "$FORCE" != "1" ]] && [[ "$PORT" =~ ^[0-9]+$ ]]; then

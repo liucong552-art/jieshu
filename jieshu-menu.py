@@ -1,4 +1,5 @@
 """Chinese interactive frontend. All business mutations use the original component operations."""
+import hashlib
 import ipaddress
 import json
 from pathlib import Path
@@ -114,7 +115,9 @@ def node_rows(api, which=None):
             meta = api.fields(path)
             tag = path.stem
             if re.fullmatch(r"[A-Za-z0-9_.-]+", tag) and meta.get("PORT"):
-                item = {"kind": "vless", "port": str(api.port(meta["PORT"])), "id": tag, "main": False}
+                identity = hashlib.sha256("\0".join((tag, meta.get("CREATE_EPOCH", ""), meta.get("UUID", ""))).encode()).hexdigest()[:32]
+                item = {"kind": "vless", "port": str(api.port(meta["PORT"])), "id": tag, "main": False,
+                        "instance": identity}
                 flavor = "WG-NAT" if meta.get("LANDING") == "nat" else "VLESS"
                 rows.append((f"{flavor} · {meta.get('ID', tag)} · {item['port']}", item))
     if which in (None, "socks5") and api.installed("socks5"):
@@ -122,7 +125,7 @@ def node_rows(api, which=None):
             node = api.read(path)
             if node.get("port") and node.get("id") == path.stem:
                 item = {"kind": "socks5", "port": str(api.port(node["port"])), "id": path.stem,
-                        "public": str(node["public_port"]), "main": False}
+                        "public": str(node["public_port"]), "main": False, "instance": node.get("instance")}
                 rows.append((f"SOCKS5 · {path.stem} · {item['port']}", item))
     return rows
 
@@ -223,12 +226,12 @@ def create_node(app, api):
 POLICY = "/usr/local/lib/jieshu-portstate.py"
 
 
-def owned_command(api, port, *args, env=None):
-    owner = api.run(POLICY, "identity", port, capture=True)
+def owned_command(api, port, *args, env=None, owner=None):
+    owner = owner or api.run(POLICY, "identity", port, capture=True)
     api.run(POLICY, "manage", port, owner, *args, env=env)
 
 
-def firewall(app, api, selected_port=None, *, owned=True):
+def firewall(app, api, selected_port=None, *, owned=True, owner=None):
     rows = [("查看端口封禁", "pause-list"), ("查看来源黑名单", "black-list"),
             ("查看来源白名单", "white-list"), ("封禁端口", "pause"), ("恢复端口", "unpause"),
             ("加入黑名单", "black-add"), ("移出黑名单", "black-del"), ("清空端口黑名单", "black-clear"),
@@ -264,18 +267,18 @@ def firewall(app, api, selected_port=None, *, owned=True):
     action_label = dict((action, label) for label, action in rows)[operation]
     if api.confirm(f"{action_label}，目标本机端口 {p}，继续？"):
         if owned and selected_port and operation == "pause":
-            owner = api.run(POLICY, "identity", p, capture=True)
+            owner = owner or api.run(POLICY, "identity", p, capture=True)
             api.run(POLICY, "pause", p, owner)
         elif owned and selected_port and operation in ("white-set", "black-add"):
-            owned_command(api, p, "bash", app.source / "jieshu-admin.sh", operation, env=env)
+            owned_command(api, p, "bash", app.source / "jieshu-admin.sh", operation, env=env, owner=owner)
         else:
             app.script("jieshu-admin.sh", operation, env=env)
 
 
-def limiter(api, selected_port=None, *, owned=True):
+def limiter(api, selected_port=None, *, owned=True, owner=None):
     action = choose("portbw", [("查看现有限速", "report"), ("查看最近日志", "logs"),
-                               ("设置静态限速", "set"), ("添加自动限速", "auto"),
-                               ("关闭自动限速", "off"), ("取消此端口限速", "del")])
+                               ("设置静态限速", "set"), ("修改上传限速", "up"), ("修改下载限速", "down"),
+                               ("启用自动限速", "auto"), ("查看自动限速状态", "auto-status"), ("关闭自动限速", "off"), ("取消此端口限速", "del")])
     if not action:
         return
     if action == "report":
@@ -285,14 +288,19 @@ def limiter(api, selected_port=None, *, owned=True):
         api.run("journalctl", "--no-pager", "-u", "portbw-tbf.service", "-n", "80")
         return
     p = selected_port or integer(api, "限制的本机端口", 1, 65535)
-    if action in ("set", "auto"):
+    if action == "auto-status":
+        api.run("portbw", "auto", "status", p)
+        return
+    if action in ("set", "auto", "up", "down"):
         if action == "set":
             args = ["portbw", "set", p, decimal(api, "上传 Mbps"), decimal(api, "下载 Mbps")]
+        elif action in ("up", "down"):
+            args = ["portbw", action, p, decimal(api, "上传 Mbps" if action == "up" else "下载 Mbps")]
         else:
             args = ["portbw", "auto", "set", p, "--up", "40", "--down", "40", "--trigger", "100",
                     "--after", "45s", "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s"]
         if selected_port and owned:
-            owned_command(api, p, *args)
+            owned_command(api, p, *args, owner=owner)
         else:
             api.run(*args)
     elif api.confirm(f"调整端口 {p} 的限速？"):
@@ -325,6 +333,12 @@ def manage_node(app, api, node):
 
 def node_action(app, api, node):
     p, name, socks = node["port"], node["id"], node["kind"] == "socks5"
+    owner = node.get("instance")
+    scope = {"JIESHU_EXPECT_INSTANCE": owner} if owner else {}
+
+    def execute(*args, env=None, **kwargs):
+        return api.run(*args, env={**(env or {}), **scope}, **kwargs)
+
     actions = [("查看详情", "show"), ("查看连接链接", "link"),
                ("设置总配额并清零", "quota"), ("取消配额", "quota-del"),
                ("查询 IP 限制或占位", "ips"), ("设置 IP 限制", "ip-set"),
@@ -344,77 +358,80 @@ def node_action(app, api, node):
     action = choose(f"管理 {name} · {p}", actions)
     if action is None:
         return False
+    if owner and execute(POLICY, "identity", p, capture=True) != owner:
+        print("节点实例已变化，请从总览重新选择。")
+        return False
     if action == "connections":
-        api.run("ss", "-Htn", "state", "established", f"( sport = :{p} )")
+        execute("ss", "-Htn", "state", "established", f"( sport = :{p} )")
     elif action == "show":
-        api.run("socks5", "show", name) if socks else api.run(
+        execute("socks5", "show", name) if socks else execute(
             "vless_audit.sh", *(("--tag", name) if not node["main"] else ()))
     elif action == "link":
         if socks:
-            api.run("socks5", "link", name)
+            execute("socks5", "link", name)
         else:
             path = (Path("/root/vless_reality_vision_url.txt") if node["main"] else
                     Path("/var/lib/vless-reality/temp") / f"{name}.url")
             print(path.read_text(encoding="utf-8").strip())
     elif action == "ips":
         if socks:
-            api.run("socks5", "ip-show", name)
+            execute("socks5", "ip-show", name)
         else:
-            api.run("bash", "-c", 'source /usr/local/lib/vless-reality/iplimit-lib.sh; vr_il_active_ips "$1"',
+            execute("bash", "-c", 'source /usr/local/lib/vless-reality/iplimit-lib.sh; vr_il_active_ips "$1"',
                     "jieshu", p)
     elif action == "ip-set":
         limit = integer(api, "最大来源 IP 数量", 1)
         sticky = integer(api, "占位秒数", 1, default="120")
-        api.run(*(["socks5", "ip-set", name, limit, sticky] if socks else ["ip_set.sh", p, limit, sticky]))
+        execute(*(["socks5", "ip-set", name, limit, sticky] if socks else ["ip_set.sh", p, limit, sticky]))
     elif action == "ip-del":
         if api.confirm(f"解除 {name} 的来源 IP 数量限制？"):
-            api.run(*(["socks5", "ip-del", name] if socks else ["ip_del.sh", p]))
+            execute(*(["socks5", "ip-del", name] if socks else ["ip_del.sh", p]))
     elif action == "quota":
         amount = decimal(api, "配额 GiB")
         if api.confirm(f"设置 {name} 的配额为 {amount} GiB；原命令可能重置当前用量。继续？"):
-            api.run(*(["socks5", "pq-set", name, amount, "--confirm-reset"] if socks else ["pq_add.sh", p, amount]))
+            execute(*(["socks5", "pq-set", name, amount, "--confirm-reset"] if socks else ["pq_add.sh", p, amount]))
     elif action == "quota-del":
         if api.confirm(f"解除 {name} 的配额并清除本期配额状态？"):
-            api.run(*(["socks5", "pq-del", name] if socks else ["pq_del.sh", p]))
+            execute(*(["socks5", "pq-del", name] if socks else ["pq_del.sh", p]))
     elif action == "renew":
         unit = choose("续期时长单位", [("分钟", 60), ("小时", 3600), ("天", 86400)])
         if unit:
             seconds = str(int(integer(api, "延长时长", 1, 2147483647 // unit)) * unit)
             if api.confirm(f"从端口 {p} 的原到期时间延长 {seconds} 秒？运行中的目标节点可能短暂断开。"):
                 args = ["socks5", "renew", name] if socks else ["vless_extend.sh", p]
-                api.run(*args, seconds, "--confirm")
+                execute(*args, seconds, "--confirm")
     elif action in ("quota-reset", "quota-remaining", "quota-clear"):
         value = "" if action == "quota-clear" else decimal(
             api, "重置后配额 GiB" if action == "quota-reset" else "本期剩余 GiB")
         if api.confirm(f"为端口 {p} 执行此次配额变更？原周期与每日真实流量记录保留。"):
             if socks:
-                api.run("socks5", "pq-clear" if action == "quota-clear" else "pq-remaining", name,
+                execute("socks5", "pq-clear" if action == "quota-clear" else "pq-remaining", name,
                         *([value] if value else []), "--confirm-reset")
             else:
                 env = {"PORT": p, "LEFT_GIB" if action == "quota-remaining" else "GIB": value}
-                app.script("jieshu-admin.sh", "quota-reset" if action == "quota-clear" else action, env=env)
+                app.script("jieshu-admin.sh", "quota-reset" if action == "quota-clear" else action, env={**env, **scope})
     elif action == "audit":
         days = integer(api, "查询天数", 1, 90, default="7")
         if socks:
             report = choose("访问审计", [("访问概览", "access"), ("完整域名排行", "access-domains"),
                                        ("错误码与明细", "access-errors")])
             if report:
-                api.run("socks5", report, p, days)
+                execute("socks5", report, p, days)
         else:
-            api.run("vless-abuse", env={"PORT": p, "DAYS": days})
+            execute("vless-abuse", env={"PORT": p, "DAYS": days})
     elif action == "traffic":
-        api.run("socks5-traffic" if socks else "vless_traffic", "main" if node["main"] else p)
+        execute("socks5-traffic" if socks else "vless_traffic", "main" if node["main"] else p)
     elif action == "delete":
         if api.confirm(f"永久删除节点 {name}（端口 {p}）及其配额和 IP 限制？"):
             if socks:
-                api.run("socks5", "del", name)
+                execute("socks5", "del", name)
             else:
-                api.run("vless_cleanup_one.sh", name, env={"FORCE": "1"})
+                execute("vless_cleanup_one.sh", name, env={"FORCE": "1"})
             return False
     elif action == "firewall":
-        firewall(app, api, p, owned=not node["main"])
+        firewall(app, api, p, owned=not node["main"], owner=owner)
     elif action == "limit":
-        limiter(api, p, owned=not node["main"])
+        limiter(api, p, owned=not node["main"], owner=owner)
     return True
 
 
@@ -447,6 +464,43 @@ def overview(api, app, views):
                                      ("异常", "broken")]) or selected
         else:
             manage_node(app, api, find_port(api, value))
+
+
+def node_batches(app, api, views):
+    _, nodes = views["snapshot"](api, check_wg=False)
+    rows = node_rows(api)
+    by_id = {(n["kind"], n["id"]): n for _, n in rows}
+    pending = [by_id[(n["kind"], n["id"])] for n in nodes if n["deleting"] and (n["kind"], n["id"]) in by_id]
+    action = choose("批量操作与待清理节点", [("查看并重试待清理节点", "retry"),
+                                          ("清空全部 VLESS 临时节点", "vless"),
+                                          ("清空全部 SOCKS5 节点", "socks5")])
+    if action == "retry":
+        selection = choose("待清理端口", [(n["port"], n) for n in pending])
+        if not selection or not api.confirm(f"重试永久清理端口 {selection['port']} 的原节点？"):
+            return
+        targets = [selection]
+    elif action in ("vless", "socks5"):
+        targets = [n for _, n in rows if n["kind"] == action and not n["main"]]
+        if not targets:
+            print("当前无待删除节点")
+            return
+        print("将永久删除端口："+ "、".join(n["port"] for n in targets))
+        if field("输入 全部 确认永久删除") != "全部":
+            return
+    else:
+        return
+    failed = 0
+    for node in targets:
+        scope = {"JIESHU_EXPECT_INSTANCE": node["instance"]}
+        try:
+            if node["kind"] == "socks5":
+                api.run("socks5", "del", node["id"], env=scope)
+            else:
+                api.run("vless_cleanup_one.sh", node["id"], env={**scope, "FORCE": "1"})
+        except (api.Failure, OSError, subprocess.SubprocessError) as error:
+            failed += 1
+            print(f"端口 {node['port']} 未删除或待恢复：{error}")
+    print(f"完成 {len(targets)-failed} 个，未完成 {failed} 个。")
 
 
 def wg_manage(app, api):
@@ -518,6 +572,8 @@ def menu(app, api):
             if api.installed("portbw"):
                 options.append(("端口限速", "limit"))
             options.append(("一键故障诊断", "doctor"))
+            if api.installed("vless") or api.installed("socks5"):
+                options.append(("批量操作与待清理节点", "batch"))
             if api.installed("wg-vps") or api.installed("nat"):
                 options.append(("WG 出口管理", "wg"))
             options.extend([("安装或补装组件", "install"), ("安全更新", "update")])
@@ -552,6 +608,8 @@ def menu(app, api):
                 views["reset_view"](api, choose)
             elif action == "doctor":
                 views["diagnose"](app, api)
+            elif action == "batch":
+                node_batches(app, api, views)
             elif action == "export":
                 api.run("vless_temp_sub.sh")
                 print("订阅已保存至 /root/vless_temp_subscription.txt")
