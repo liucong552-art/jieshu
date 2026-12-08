@@ -131,9 +131,14 @@ def apply_row(app, api, row):
     saved = WHITE / f"{p}.nft"
     if not saved.is_file() or markers not in saved.read_text(encoding="utf-8"):
         raise api.Failure("白名单持久化状态未验证")
-    for address in addresses:
-        if not re.search(r"(?<![0-9.])" + re.escape(address) + r"(?![0-9.])", raw):
-            raise api.Failure("运行白名单与确认名单不一致")
+    selectors = [part["match"]["right"] for rule in rules for part in rule.get("expr", [])
+                 if "match" in part and part["match"].get("left") ==
+                 {"payload": {"protocol": "ip", "field": "saddr"}} and part["match"].get("op") == "!="]
+    if len(selectors) != 1:
+        raise api.Failure("运行白名单缺少唯一的 IPv4 来源条件")
+    allowed = selectors[0].get("set", []) if isinstance(selectors[0], dict) else [selectors[0]]
+    if set(allowed) != set(addresses):
+        raise api.Failure("运行白名单与确认名单不一致")
     if api.run("systemctl", "is-enabled", f"jsh-whitelist@{p}.service", capture=True) != "enabled":
         raise api.Failure("白名单开机恢复状态未验证")
 

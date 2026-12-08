@@ -94,7 +94,19 @@ upgrade() {
     [[ -f "$unit" && ! -L "$unit" ]] && cmp -s "$unit" "$service" ||
         fail 'TBF systemd 单元与目标不兼容，保留现版'
     local current backup staged
+    backup="${payload}.upgrade.previous"
     current="$(sha256sum "$payload" | cut -d ' ' -f 1)"
+    if [[ -f "$backup" ]]; then
+        [[ ! -L "$backup" ]] &&
+            printf '%s  %s\n' "$compatible_predecessor" "$backup" | sha256sum -c --status ||
+            fail '未完成的 TBF 事务备份无法确认，保守保留运行状态'
+        # A previous interrupted update may already have activated either
+        # binary. Roll back the executable only; keep effective tc objects.
+        mv -f -- "$backup" "$payload"
+        systemctl restart "$service"
+        verify
+        current="$compatible_predecessor"
+    fi
     if [[ "$current" == "$program_hash" ]]; then verify; return; fi
     [[ "$current" == "$compatible_predecessor" ]] || fail '当前 TBF 版本未验证可升级，保留现版'
     verify || fail '原 TBF 尚有异常，保留现版'
@@ -111,10 +123,12 @@ for port in policies:
             sys.exit("TBF 正在累计触发采样，稍后重试")
 '
     python3 -IB portbw.py audit --json >/dev/null || fail '新版无法验证现有策略'
-    backup="$(mktemp "${payload}.previous.XXXXXX")"
     staged="$(mktemp "${payload}.staged.XXXXXX")"
-    install -m 0755 "$payload" "$backup"
     install -m 0755 portbw.py "$staged"
+    install -m 0755 "$payload" "${backup}.tmp"
+    mv -f -- "${backup}.tmp" "$backup"
+    sync -f "$backup"
+    # Ensure a signal after switching can be recovered on the next run.
     mv -f -- "$staged" "$payload"
     if systemctl restart "$service" && verify; then
         rm -f -- "$backup"

@@ -921,7 +921,7 @@ python3 -c 'exec("import fcntl\nimport os\nimport re\nimport subprocess\nimport 
 PORT=40000; mapfile -t files < <(grep -l "^PORT=${PORT}$" /var/lib/vless-reality/temp/*.env 2>/dev/null); [ "${#files[@]}" -eq 1 ] || { [ "${#files[@]}" -eq 0 ] && echo "没找到端口 ${PORT} 对应的临时节点" >&2 || echo "端口 ${PORT} 匹配到多个临时节点，请先运行 vless_audit.sh 检查" >&2; exit 1; }; TAG=${files[0]##*/}; TAG=${TAG%.env}; FORCE=1 /usr/local/sbin/vless_cleanup_one.sh "$TAG"
 ```
 
-该命令只删除临时节点，不会删除主节点；普通临时节点和 WG-NAT 临时节点均适用。独立 `portbw` 限速策略和本手册的手工黑名单 / 端口暂停规则不随节点删除自动撤销，复用端口前需分别检查。
+该命令适用于普通 VLESS 与 WG-NAT 临时节点。永久删除会清理通过节点菜单设置并能确认归属的规则，以及节点自身的配额和限制。独立 `portbw`、黑白名单和端口暂停规则仍需分别检查，复用检查会提示。
 
 ### 清空全部临时节点
 
