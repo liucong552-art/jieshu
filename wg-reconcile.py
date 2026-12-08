@@ -5,7 +5,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import ipaddress
@@ -13,11 +13,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import quote
 
 
 WIREGUARD = Path("/etc/wireguard")
@@ -305,7 +307,11 @@ def retire_legacy_timers(interface):
 def migrate(interface, role, drop, observe):
     with interface.lock(role, wait=15):
         if interface.state_path.exists():
-            raise ConfigError("interface already managed")
+            state = interface.state()
+            if state["role"] != role or drop:
+                raise ConfigError("interface already managed; use peer commands to change its configuration")
+            print(f"{interface.name} already managed as {role}")
+            return
         original = read_secure(interface.conf)
         base, blocks = config_sections(original)
         config = fields(base)
@@ -518,6 +524,7 @@ def reconcile(interface, no_repair=False):
 
 def reconcile_locked(interface, no_repair):
     state = interface.state()
+    finish_initial_address(interface, state)
     base = read_secure(interface.directory / "base.conf")
     current = read_secure(interface.conf)
     if current != base:
@@ -606,10 +613,119 @@ def settings(interface):
     return {key.upper(): value for key, value in fields(read_secure(interface.env)).items()}
 
 
+def backfill_command(key, address, endpoint="-"):
+    validate_key(key)
+    address = str(ipaddress.IPv4Interface(address))
+    if endpoint and endpoint != "-":
+        parse_endpoint(endpoint)
+    ref = quote(os.environ.get("JIESHU_WG_REF", "main"), safe="/")
+    archive = shlex.quote(f"https://codeload.github.com/liucong552-art/jieshu/tar.gz/{ref}")
+    args = " ".join(f"'{value}'" for value in (key, address, endpoint) if value)
+    # Old receivers can still be used by older NAT managers. The new line
+    # refreshes the receiver only when it lacks automatic enrollment support.
+    return (
+        "( set -e; if ! grep -Fqx '# jieshu-wg-auto-backfill-v1' /usr/local/sbin/wg_nat_set_peer.sh 2>/dev/null "
+        "|| ! test -x /usr/local/sbin/jieshu-wg; then "
+        "umask 077; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; "
+        "if ! command -v curl >/dev/null || ! command -v python3 >/dev/null; then "
+        "apt-get update; apt-get install -y ca-certificates curl python3; fi; "
+        f"curl -fsSL {archive} -o \"$d/release.tgz\"; "
+        "tar -xzf \"$d/release.tgz\" -C \"$d\" --strip-components=1 --wildcards -- '*/vpswg.sh' '*/wg-reconcile.py'; "
+        "bash \"$d/vpswg.sh\"; fi; "
+        f"/usr/local/sbin/wg_nat_set_peer.sh {args} )"
+    )
+
+
+def active_nat_endpoint(interface):
+    listen_port = fields(read_secure(interface.directory / "base.conf")).get("listenport")
+    if not listen_port or not listen_port.isdigit() or not 1 <= int(listen_port) <= 65535:
+        raise ConfigError("VPS-initiated mode needs a fixed NAT ListenPort")
+    endpoint = os.environ.get("WG_NAT_ENDPOINT")
+    if endpoint:
+        host, port = parse_endpoint(endpoint)
+        return f"{host}:{port}"
+    routes = json.loads(output("ip", "-j", "-4", "route", "get", "1.1.1.1"))
+    try:
+        host = valid_ip(routes[0].get("prefsrc", ""), resolved=True)
+    except (ValueError, IndexError):
+        host = valid_ip(output("curl", "-4fsS", "--max-time", "4", "https://api.ipify.org"), resolved=True)
+    return f"{host}:{listen_port}"
+
+
+@contextmanager
+def vless_temp_lock():
+    directory = Path("/run/vless-reality")
+    ensure_dir(directory)
+    fd = os.open(directory / "temp.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ConfigError("VLESS node manager is busy") from None
+                time.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)
+
+
+def assign_initial_address(interface, state, desired):
+    """Repair only the peer-less VPS placeholders produced by older installers."""
+    if state["peers"] or state["maintenance"] or (interface.device() and interface.wg("peers")):
+        raise ConfigError("address change requires a coordinated interface reconfiguration")
+    if desired.prefixlen != 24 or desired.ip in (desired.network.network_address, desired.network.broadcast_address):
+        raise ConfigError("NAT must assign a host address in a /24")
+    for path in Path("/var/lib/vless-reality/temp").glob("*.env"):
+        meta = fields(read_secure(path))
+        if meta.get("landing") == "nat" and meta.get("wg_if") == interface.name:
+            raise ConfigError("VLESS nodes already reference this interface")
+    for link in json.loads(output("ip", "-j", "-4", "addr", "show")):
+        if any(addr.get("local") == str(desired.ip) for addr in link.get("addr_info", [])):
+            raise ConfigError("assigned WireGuard address is already in use locally")
+    state["initial_address_from"] = state["address"]
+    state["address"] = str(desired)
+
+
+def finish_initial_address(interface, state):
+    previous = state.get("initial_address_from")
+    if not previous:
+        return
+    desired = state["address"]
+    base_path = interface.directory / "base.conf"
+    base = read_secure(base_path)
+    if fields(base).get("address") not in (previous, desired):
+        raise ConfigError("unexpected VPS base address during enrollment")
+    old_base = re.sub(r"(?im)^([ \t]*Address[ \t]*=[ \t]*)[^\r\n]+$",
+                      lambda m: m[1] + previous, base, count=1)
+    new_base = re.sub(r"(?im)^([ \t]*Address[ \t]*=[ \t]*)[^\r\n]+$",
+                      lambda m: m[1] + desired, base, count=1)
+    if read_secure(interface.conf) not in (base, old_base, new_base):
+        raise ConfigError("managed interface changed during enrollment")
+    env = read_secure(interface.env)
+    if fields(env).get("wg_addr") not in (previous, desired):
+        raise ConfigError("unexpected VPS environment address during enrollment")
+    if interface.device():
+        interface.verify_owner(state)
+        run("ip", "-4", "address", "replace", desired, "dev", interface.name)
+        current = output("ip", "-4", "-o", "address", "show", "dev", interface.name).split()
+        if previous in current:
+            run("ip", "-4", "address", "del", previous, "dev", interface.name)
+    write_file(interface.env, re.sub(r"(?m)^WG_ADDR=.*$", f"WG_ADDR={desired}", env, count=1))
+    write_file(base_path, new_base)
+    write_file(interface.conf, new_base)
+    del state["initial_address_from"]
+    write_json(interface.state_path, state)
+
+
 def change_peer(interface, args):
     current = interface.state()
-    with interface.lock(current["role"], wait=15):
+    node_lock = vless_temp_lock() if args.action == "gateway" else nullcontext()
+    with node_lock, interface.lock(current["role"], wait=15):
         state = interface.state()
+        finish_initial_address(interface, state)
         previous = deepcopy(state)
         peers = state["peers"]
         role = state["role"]
@@ -617,6 +733,7 @@ def change_peer(interface, args):
         cfg = settings(interface)
         name = "gateway" if args.action == "gateway" else validate_name(args.name)
         old = peers.get(name)
+        backfill_endpoint = "-"
         if interface.device():
             interface.verify_owner(state)
         if args.action == "delete":
@@ -633,6 +750,8 @@ def change_peer(interface, args):
                                 if ip != address.ip and f"{ip}/32" not in used), "")
             if not args.endpoint:
                 raise ConfigError("missing endpoint; use '-' for a roaming-only peer")
+            if args.endpoint == "-":
+                backfill_endpoint = active_nat_endpoint(interface)
             endpoint = "" if args.endpoint == "-" else f"{args.endpoint}:{args.port or cfg.get('WG_PORT', '51820')}"
             peers[name] = peer_from_fields(dict(publickey=args.key, endpoint=endpoint, allowedips=allowed,
                                                   persistentkeepalive=cfg.get("PERSISTENT_KEEPALIVE", "25"),
@@ -641,7 +760,7 @@ def change_peer(interface, args):
             if role != "vps":
                 raise ConfigError("gateway is only for VPS interfaces")
             if args.address and ipaddress.IPv4Interface(args.address) != address:
-                raise ConfigError("address change requires a coordinated interface reconfiguration")
+                assign_initial_address(interface, state, ipaddress.IPv4Interface(args.address))
             endpoint = args.endpoint
             if endpoint is None:
                 endpoint = f"{old['host']}:{old['port']}" if old and old["host"] else ""
@@ -658,18 +777,22 @@ def change_peer(interface, args):
         state["retired"] = sorted(retired - keys)
         state["probe_disabled"] = [name for name in state.get("probe_disabled", []) if name in peers]
         write_json(interface.state_path, state)
+        enrollment = bool(state.get("initial_address_from"))
+        finish_initial_address(interface, state)
         if interface.device() and not state["maintenance"]:
             ensure_dir(RUN)
             try:
                 apply_change(interface, old, peers.get(name))
             except (ConfigError, OSError, subprocess.TimeoutExpired):
-                write_json(interface.state_path, previous)
-                apply_change(interface, peers.get(name), old)
+                if not enrollment:
+                    write_json(interface.state_path, previous)
+                    apply_change(interface, peers.get(name), old)
                 raise
         if args.action == "add":
             assigned = ipaddress.IPv4Network(peers[name]["allowed"]).network_address
-            print(f"{name} {peers[name]['allowed']}\n"
-                  f"/usr/local/sbin/wg_nat_set_peer.sh '{state['identity']}' '{assigned}/24'")
+            print(f"{name} {peers[name]['allowed']}")
+            print("在对应 VPS 原样执行以下整行：")
+            print(backfill_command(state["identity"], f"{assigned}/24", backfill_endpoint))
     run("systemctl", "start", "--no-block", f"jieshu-wg-reconcile@{interface.name}.service", check=False)
 
 
@@ -807,6 +930,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("install")
+    backfill = actions.add_parser("backfill-command")
+    backfill.add_argument("key")
+    backfill.add_argument("address")
     proxy = actions.add_parser("proxy-config")
     proxy.add_argument("source", type=Path)
     proxy.add_argument("target", type=Path)
@@ -843,6 +969,9 @@ def main():
         raise ConfigError("run as root")
     if args.action == "install":
         install()
+        return
+    if args.action == "backfill-command":
+        print(backfill_command(args.key, args.address))
         return
     if args.action == "proxy-config":
         nat_proxy_config(args.source, args.target, args.mark)
