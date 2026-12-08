@@ -22,7 +22,7 @@ OWNED_TABLES = {"vr_pq", "vr_iplimit", "s5m_quota", "s5m_ip",
                 "jsh_cidrban", "jsh_ipban"}
 PORT_TABLE = re.compile(r"(?:pause_vless_|s5wl_)([0-9]{1,5})$")
 RULE_PORT = re.compile(r"(?:^jshcidr:([0-9]{1,5}):|[-_:]([0-9]{1,5})(?:-local|-family|-refresh|-claim|-drop|-failsafe|$))")
-OBJECT_PORT = re.compile(r"^(?:vr_pq_(?:q|in|out)|vr_il(?:_v[46])?|s5m_(?:q|ci|co|ip))_([0-9]{1,5})$")
+OBJECT_PORT = re.compile(r"^(?:vr_pq_(?:q|in|out)|vr_il(?:[46]|_v[46])?|s5m_(?:q|ci|co|ip|i4))_([0-9]{1,5})$")
 OWNER_TAG = re.compile(r"(?:^| )jieshu-node:([0-9a-f]{32})$")
 
 
@@ -120,6 +120,20 @@ def inspect_ports():
         add(path.name, "节点封禁的开机恢复")
     for port in read_policies():
         add(port, "TBF 策略")
+    for device in json.loads(run("ip", "-j", "link", "show", "type", "ifb").stdout):
+        match = re.fullmatch(r"portbw-tbf:1:([0-9]{1,5}):(up|down)", device.get("ifalias", ""))
+        if not match:
+            match = re.fullmatch(r"pbwt[ud]([0-9]{1,5})", device.get("ifname", ""))
+        if match:
+            add(match[1], "TBF 内核 IFB")
+    if TBF.is_file():
+        iface = json.loads(TBF.read_text(encoding="utf-8"))["iface"]
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", iface):
+            raise PortError("限速接口配置无效")
+        for direction in ("ingress","egress"):
+            filters = run("tc", "-j", "filter", "show", "dev", iface, direction).stdout
+            for item in re.findall(r'"cookie"\s*:\s*"70627774([0-9a-fA-F]{4})[0-9a-fA-F]{4}"', filters):
+                add(int(item,16), "TBF 内核过滤规则")
     for item in ruleset():
         name, obj = next(iter(item.items()))
         if not isinstance(obj, dict):
@@ -168,6 +182,8 @@ def eligible_to_keep(port, reasons):
     allowed = {"TBF 策略", "白名单持久化配置", "白名单开机恢复",
                "jsh_cidrban", "jsh_ipban", "jsh-cidrban.nft", "jsh-ipban.nft",
                f"s5wl_{port}", f"pause_vless_{port}"}
+    if "TBF 策略" in reasons:
+        allowed.update(("TBF 内核 IFB","TBF 内核过滤规则"))
     if not set(reasons) <= allowed:
         return False
     if any(marker(row) for rows in policy_owners(port).values() for row in rows):

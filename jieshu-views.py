@@ -106,7 +106,9 @@ def snapshot(api, *, check_wg=True):
                 continue
             expire = int(meta.get("EXPIRE_EPOCH", "0")) if file != path else None
             q = api.fields(VLESS / "quota" / f"{p}.env")
-            total = int(q["ORIGINAL_LIMIT_BYTES"]) if q else None
+            declared = meta.get("PQ_LIMIT_BYTES")
+            total = int(q["ORIGINAL_LIMIT_BYTES"]) if q else int(declared) if declared else None
+            missing_quota = bool(declared and not q)
             used = limit = None
             if q and kernel is not None and q.get("REBUILD_PENDING") != "1":
                 try:
@@ -136,7 +138,8 @@ def snapshot(api, *, check_wg=True):
                               main=file == path, unit="xray.service" if file == path else f"{file.stem}.service",
                               expires=expire, quota=total, used=used, left=limit, slots=slots, iplimit=iplimit,
                               interval=int(q.get("RESET_INTERVAL_SECONDS", "0")),
-                              reset=int(q.get("NEXT_RESET_EPOCH", "0")), pending=q.get("REBUILD_PENDING") == "1",
+                              reset=int(q.get("NEXT_RESET_EPOCH", "0")),
+                              pending=missing_quota or q.get("REBUILD_PENDING") == "1",
                               deleting=meta.get("DELETE_PENDING") == "1", wg=wgstatus,
                               grace=int(meta.get("WATCHDOG_GRACE_START_EPOCH", "0") or 0)))
     if api.installed("socks5") and SOCKS_CORE.is_file():
