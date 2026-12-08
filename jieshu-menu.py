@@ -238,9 +238,18 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
             ("查看来源白名单", "white-list"), ("封禁端口", "pause"), ("恢复端口", "unpause"),
             ("加入黑名单", "black-add"), ("移出黑名单", "black-del"), ("清空端口黑名单", "black-clear"),
             ("添加或替换端口白名单", "white-set"), ("解除端口白名单", "white-del")]
-    if selected_port is None and api.installed("socks5"):
-        rows.append(("从 SOCKS5 成功访问历史创建白名单", "white-history"))
+    if selected_port is None:
+        if api.installed("socks5"):
+            rows.append(("从 SOCKS5 成功访问历史创建白名单", "white-history"))
+        rows.append(("批量解除全部来源白名单", "white-clear"))
     operation = choose("防火墙限制", rows)
+    if operation == "white-clear":
+        report = app.script("jieshu-admin.sh", "white-list", capture=True)
+        ports = re.findall(r"(?m)^【端口 ([0-9]+)】", report)
+        print(report)
+        if ports and field("这些端口将不再限制来源 IP。输入 全部 确认") == "全部":
+            app.script("jieshu-admin.sh", "white-del", "--all", env={"JIESHU_WHITE_REMOVE_PORTS": ",".join(ports)})
+        return
     if operation == "white-history":
         runpy.run_path(str(app.source / "jieshu-history.py"))["menu"](app, api, integer)
         return
@@ -730,7 +739,7 @@ def menu(app, api):
             elif action == "overview":
                 overview(api, app, views)
             elif action == "reset-time":
-                views["reset_view"](api, choose)
+                views["reset_view"](api, choose, lambda: integer(api, "本机端口", 1, 65535, optional=True))
             elif action == "doctor":
                 views["diagnose"](app, api)
             elif action == "batch":

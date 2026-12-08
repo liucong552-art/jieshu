@@ -79,7 +79,7 @@ class ViewTests(unittest.TestCase):
         api = type("NoKernelQueries", (), {"run": lambda *_: self.fail("unexpected kernel probe")})()
         with patch.dict(VIEWS["reset_view"].__globals__, {"reset_records": lambda _: [unlimited, valid, broken]}), \
                 patch.object(VIEWS["time"], "time", return_value=200):
-            rendered = self.capture(lambda: VIEWS["reset_view"](api, lambda *_: "reset"))
+            rendered = self.capture(lambda: VIEWS["reset_view"](api, lambda *_: "reset", lambda: self.fail("unexpected port prompt")))
         self.assert_aligned(rendered, 120)
         self.assertLess(rendered.index("45000"), rendered.index("443"))
         for value in ("下次重置（北京时间）", "等待重置", "不限量", "配置异常"):

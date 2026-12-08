@@ -358,15 +358,21 @@ def render(nodes):
         print(note)
 
 
-def reset_view(api, choose):
-    sort = choose("重置时间排序", [("按端口", "port"), ("按最近重置时间", "reset")])
+def reset_view(api, choose, select_port):
+    sort = choose("重置时间查询", [("按端口", "port"), ("按最近重置时间", "reset"),
+                                  ("只看指定端口", "selected")])
     if not sort:
+        return
+    port = select_port() if sort == "selected" else None
+    if sort == "selected" and not port:
         return
     now = int(time.time())
     rows = []
     nodes = sorted(reset_records(api), key=lambda n: (
         (n["reset"] or 10**15, int(n["port"])) if sort == "reset" else (int(n["port"]),)))
     for n in nodes:
+        if port and n["port"] != port:
+            continue
         reset, interval, created = n["reset"], n["interval"], n["created"]
         invalid = (reset is None or interval not in (0, D30) or bool(reset) != bool(interval)
                    or (reset and (not created or reset <= created or (reset - created) % D30)))
@@ -378,7 +384,7 @@ def reset_view(api, choose):
                      timestamp(reset), countdown(reset-now) if reset else "—", status))
     render_table(("端口", "类型", "重置周期", "下次重置（北京时间）", "距下次重置", "重置状态"), rows, right=(0,))
     if not rows:
-        print("当前没有节点。")
+        print(f"未找到端口 {port}。" if port else "当前没有节点。")
 
 
 def limit_view(api, port=None):

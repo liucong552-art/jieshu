@@ -50,6 +50,18 @@ class MenuTests(unittest.TestCase):
                                        "white-del", env={"PORT": "40000", "P": "40000"}, owner="a"*32)
         app.script.assert_not_called()
 
+    def test_bulk_whitelist_removal_requires_confirmation_and_pins_ports(self):
+        api = SimpleNamespace(installed=lambda _: False)
+        script = Mock(return_value="【端口 40000】 正常\n【端口 40002】 正常")
+        app = SimpleNamespace(script=script)
+        with patch.dict(MENU["firewall"].__globals__, {
+            "choose": lambda *_: "white-clear", "field": lambda *_: "全部",
+        }):
+            MENU["firewall"](app, api)
+        self.assertEqual(script.call_args_list[0].args, ("jieshu-admin.sh", "white-list"))
+        self.assertEqual(script.call_args_list[1].args, ("jieshu-admin.sh", "white-del", "--all"))
+        self.assertEqual(script.call_args_list[1].kwargs["env"]["JIESHU_WHITE_REMOVE_PORTS"], "40000,40002")
+
 
 if __name__ == "__main__":
     unittest.main()
