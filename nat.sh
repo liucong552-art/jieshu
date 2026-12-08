@@ -58,6 +58,8 @@ FIREWALL_SCRIPT="/usr/local/sbin/wg_exit_firewall.sh"
 FIREWALL_SERVICE="/etc/systemd/system/wg-exit-firewall@.service"
 FIREWALL_TIMER="/etc/systemd/system/wg-exit-firewall@.timer"
 SYSCTL_FILE="/etc/sysctl.d/99-wg-exit.conf"
+RECONCILER="/usr/local/sbin/jieshu-wg"
+MANAGED_STATE="${WG_DIR}/${WG_IF}.jieshu/state.json"
 
 TX_ACTIVE=0
 TX_DIR=""
@@ -1412,6 +1414,40 @@ main(){
   local cmd="${1:-}"
   validate_runtime_parameters
   require_supported_platform
+  if [[ -f "$MANAGED_STATE" ]]; then
+    [[ -x "$RECONCILER" ]] || fail "缺少 WG 恢复组件，请从同一版本重新安装 wg-reconcile.py"
+    case "$cmd" in
+      init)
+        [[ $# -eq 1 ]] || fail "用法: bash $0 init"
+        merge_saved_state_if_exists
+        [[ "$(sed -n 's/^WG_ADDR=//p' "$STATE_FILE")" == "$WG_ADDR" &&
+           "$(sed -n 's/^WAN_IF=//p' "$STATE_FILE")" == "$WAN_IF" &&
+           "$(sed -n 's/^WG_PORT=//p' "$STATE_FILE")" == "$WG_PORT" &&
+           "$(sed -n 's/^PERSISTENT_KEEPALIVE=//p' "$STATE_FILE")" == "$PERSISTENT_KEEPALIVE" ]] \
+          || fail "修改共享接口参数前请按维护流程迁移"
+        exec "$RECONCILER" reconcile "$WG_IF"
+        ;;
+      add)
+        case "$#" in
+          4) exec "$RECONCILER" add "$WG_IF" "$2" "$(clean_pubkey "$4")" --endpoint="$3" ;;
+          5) exec "$RECONCILER" add "$WG_IF" "$2" "$(clean_pubkey "$5")" --endpoint="$3" --address="$4" ;;
+          *) fail "用法: bash $0 add <name> <VPS_IP或域名> '<VPS_WG_PUBLIC_KEY>'" ;;
+        esac
+        ;;
+      del)
+        [[ $# -eq 2 ]] || fail "用法: bash $0 del <name>"
+        exec "$RECONCILER" delete "$WG_IF" "$2"
+        ;;
+      list|status)
+        [[ $# -eq 1 ]] || fail "用法: bash $0 $cmd"
+        exec "$RECONCILER" status "$WG_IF"
+        ;;
+      probe-*)
+        [[ $# -eq 2 ]] || fail "用法: bash $0 $cmd <peer_name>"
+        exec "$RECONCILER" probe "$WG_IF" "${cmd#probe-}" "$2"
+        ;;
+    esac
+  fi
   command -v flock >/dev/null 2>&1 || fail "缺少 flock（util-linux）"
   install -d -m 755 /run/lock
   exec 9>"/run/lock/vr-wg-exit-${WG_IF}.lock"
@@ -1425,6 +1461,10 @@ main(){
     init)
       [[ $# -eq 1 ]] || fail "用法: bash $0 init"
       cmd_init
+      if [[ -x "$RECONCILER" ]]; then
+        flock -u 9
+        "$RECONCILER" migrate "$WG_IF" exit
+      fi
       ;;
     add)
       case "$#" in
