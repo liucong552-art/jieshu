@@ -26,7 +26,7 @@ OBJECT_PORT = re.compile(r"^(?:vr_pq_(?:q|in|out)|vr_il(?:_v[46])?|s5m_(?:q|ci|c
 OWNER_TAG = re.compile(r"(?:^| )jieshu-node:([0-9a-f]{32})$")
 
 
-class PortError(Exception):
+class PortError(RuntimeError):
     pass
 
 
@@ -319,7 +319,7 @@ def main():
             raise PortError(f"端口 {args.port} 有占用或独立规则：{'、'.join(sorted(reasons))}")
     elif args.action == "identity":
         print(identity_at(args.port))
-    elif args.action == "cleanup":
+    else:
         if not re.fullmatch(r"[0-9a-f]{32}", args.owner):
             raise PortError("实例标识无效")
         if not 1 <= args.port <= 65535:

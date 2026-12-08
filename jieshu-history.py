@@ -123,6 +123,20 @@ def apply_row(app, api, row):
     api.run("/usr/local/lib/jieshu-portstate.py", "manage", p, row["instance"],
             "bash", app.source / "jieshu-admin.sh", "white-set",
             env={"P": p, "IPS4": " ".join(addresses), "IPS6": "", "PROTO": "tcp", "JIESHU_WHITE_NEW": "1"})
+    markers = f"jieshu-node:{row['instance']}"
+    raw = api.run("nft", "-j", "list", "table", "inet", f"s5wl_{p}", capture=True)
+    rules = [row["rule"] for row in json.loads(raw)["nftables"] if "rule" in row]
+    if len(rules) != 2 or any(rule.get("comment") != markers for rule in rules):
+        raise api.Failure("内核白名单和已确认的节点实例不一致")
+    saved = WHITE / f"{p}.nft"
+    if not saved.is_file() or markers not in saved.read_text(encoding="utf-8"):
+        raise api.Failure("白名单持久化状态未验证")
+    for address in addresses:
+        if not re.search(r"(?<![0-9.])" + re.escape(address) + r"(?![0-9.])", raw):
+            raise api.Failure("运行白名单与确认名单不一致")
+    if api.run("systemctl", "is-enabled", f"jsh-whitelist@{p}.service", capture=True) != "enabled":
+        raise api.Failure("白名单开机恢复状态未验证")
+
 
 
 def menu(app, api, day_prompt):

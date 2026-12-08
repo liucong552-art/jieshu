@@ -162,7 +162,7 @@ need_basic_tools
 install_defaults
 
 PORT_TOOL=/usr/local/lib/jieshu-portstate.py
-PORT_TOOL_HASH="5d1c431a59a01db50786c0dfbcb3c395fc5de90c7e3c8ccbf64bdffe4a82d6de"
+PORT_TOOL_HASH="245b847e600fb1862753c8178259e70ba3ef119abaebc52c40b498b2891ba19d"
 if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$PORT_TOOL" | sha256sum -c --status; then
   source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   install -d -m 0755 /usr/local/lib
@@ -4767,13 +4767,13 @@ if [[ "$PORT" =~ ^[0-9]+$ ]]; then
 fi
 
 rm -f "$CFG" "$UNIT_FILE" "$URL_FILE" "${VR_LOCK_DIR}/${TAG}.nat-dns.json"
+/usr/local/sbin/vless_temp_sub.sh >/dev/null 2>&1 || cleanup_rc=1
+systemctl daemon-reload >/dev/null 2>&1 || cleanup_rc=1
 if (( cleanup_rc == 0 )); then
   rm -f "$META"
 else
-  echo "⚠️  ${TAG} 的 nftables 清理未完成，保留 meta 供 GC/watchdog 重试" >&2
+  echo "⚠️  ${TAG} 存在待清理对象，保留 meta 供 GC/watchdog 重试" >&2
 fi
-/usr/local/sbin/vless_temp_sub.sh >/dev/null 2>&1 || cleanup_rc=1
-systemctl daemon-reload >/dev/null 2>&1 || true
 exit "$cleanup_rc"
 __VR_FILE_22__
 chmod 755 '/usr/local/sbin/vless_cleanup_one.sh'

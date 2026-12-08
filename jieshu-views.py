@@ -60,7 +60,7 @@ def ready(api, key):
     return "正常" if result.returncode == 0 else (result.stderr.strip() or "故障")
 
 
-def snapshot(api):
+def snapshot(api, *, check_wg=True):
     now = int(time.time())
     raw = output(api, "nft", "-j", "-n", "-a", "list", "ruleset")
     rules = json.loads(raw).get("nftables", []) if raw else None
@@ -122,7 +122,7 @@ def snapshot(api):
             slots = len(ipset.get("elem", [])) if ipset is not None else None
             wg = meta.get("LANDING") == "nat"
             wgstatus = None
-            if wg:
+            if wg and check_wg:
                 key = wireguard_key(meta)
                 if key not in wireguard:
                     try:
@@ -195,7 +195,7 @@ def render(nodes):
 
 
 def reset_view(api, choose):
-    now, nodes = snapshot(api)
+    now, nodes = snapshot(api, check_wg=False)
     sort = choose("重置时间排序", [("按端口", "port"), ("按最近重置时间", "reset")])
     if not sort:
         return
@@ -212,6 +212,20 @@ def diagnose(app, api):
     _, nodes = snapshot(api)
     render(nodes)
     print("\n公网入站与外部防火墙：未进行外部验证")
+    pending = [n["port"] for n in nodes if n["deleting"] or n["pending"]]
+    if pending:
+        print("待清理或配额事务："+"、".join(pending))
+    source = Path("/usr/local/lib/jieshu-portstate.py")
+    if source.is_file():
+        try:
+            ports = runpy.run_path(str(source))["inspect_ports"]()
+            managed = {int(n["port"]) for n in nodes}
+            orphan = {p: causes for p,causes in ports.items()
+                      if p not in managed and causes-{"系统监听"}}
+            for p,causes in sorted(orphan.items()):
+                print(f"端口 {p} 保留或残留规则："+ "、".join(sorted(causes)))
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"无法确认端口残留：{error}")
     for meta_file in (VLESS / "main/main.env", Path("/etc/socks5-manager/settings.json")):
         if not meta_file.is_file():
             continue
