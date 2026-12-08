@@ -733,6 +733,7 @@ def change_peer(interface, args):
         cfg = settings(interface)
         name = "gateway" if args.action == "gateway" else validate_name(args.name)
         old = peers.get(name)
+        enrollment_request = getattr(args, "enroll", False)
         backfill_endpoint = "-"
         if interface.device():
             interface.verify_owner(state)
@@ -743,6 +744,15 @@ def change_peer(interface, args):
         elif args.action == "add":
             if role != "exit":
                 raise ConfigError("add is only for exit interfaces")
+            if enrollment_request:
+                validate_key(args.key)
+                if old and old["key"] != args.key:
+                    raise ConfigError("peer name belongs to a different public key")
+                existing = next((peer for peer in peers.values() if peer["key"] == args.key), None)
+                if existing:
+                    endpoint = active_nat_endpoint(interface) if not existing["host"] else "-"
+                    enrollment_receipt(state, existing, endpoint)
+                    return
             used = {peer["allowed"] for peer in peers.values()}
             allowed = args.address or (old["allowed"] if old else "")
             if not allowed:
@@ -753,6 +763,10 @@ def change_peer(interface, args):
             if args.endpoint == "-":
                 backfill_endpoint = active_nat_endpoint(interface)
             endpoint = "" if args.endpoint == "-" else f"{args.endpoint}:{args.port or cfg.get('WG_PORT', '51820')}"
+            if enrollment_request and endpoint:
+                host, port = parse_endpoint(endpoint)
+                if any((peer["host"], peer["port"]) == (host, port) for peer in peers.values()):
+                    raise ConfigError("endpoint belongs to a different public key")
             peers[name] = peer_from_fields(dict(publickey=args.key, endpoint=endpoint, allowedips=allowed,
                                                   persistentkeepalive=cfg.get("PERSISTENT_KEEPALIVE", "25"),
                                                   presharedkey=old["psk"] if old else ""), role, address)
@@ -789,11 +803,20 @@ def change_peer(interface, args):
                     apply_change(interface, peers.get(name), old)
                 raise
         if args.action == "add":
-            assigned = ipaddress.IPv4Network(peers[name]["allowed"]).network_address
-            print(f"{name} {peers[name]['allowed']}")
-            print("在对应 VPS 原样执行以下整行：")
-            print(backfill_command(state["identity"], f"{assigned}/24", backfill_endpoint))
+            if enrollment_request:
+                enrollment_receipt(state, peers[name], backfill_endpoint)
+            else:
+                assigned = ipaddress.IPv4Network(peers[name]["allowed"]).network_address
+                print(f"{name} {peers[name]['allowed']}")
+                print("在对应 VPS 原样执行以下整行：")
+                print(backfill_command(state["identity"], f"{assigned}/24", backfill_endpoint))
     run("systemctl", "start", "--no-block", f"jieshu-wg-reconcile@{interface.name}.service", check=False)
+
+
+def enrollment_receipt(state, peer, endpoint):
+    address = ipaddress.IPv4Network(peer["allowed"]).network_address
+    print(json.dumps({"key": state["identity"], "address": f"{address}/24",
+                      "endpoint": endpoint}))
 
 
 def apply_change(interface, old, new):
@@ -955,6 +978,7 @@ def main():
             command.add_argument("--address")
         if action == "add":
             command.add_argument("--port", type=int)
+            command.add_argument("--enroll", action="store_true", help=argparse.SUPPRESS)
         if action == "ready":
             for key in ("mark", "table", "priority", "max_age"):
                 command.add_argument(key, type=int)

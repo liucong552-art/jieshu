@@ -410,6 +410,15 @@ load_defaults() {
   . "$DEFAULTS_FILE"
   set +a
 
+  if [[ -n "${1:-}" ]]; then
+    [[ ! -L "$DEFAULTS_FILE" ]] || die "初始化不接受符号链接配置"
+    local configured_domain=""
+    if [[ -n "${PUBLIC_DOMAIN:-}" ]]; then
+      configured_domain="$(normalize_domain "$PUBLIC_DOMAIN")" || die "PUBLIC_DOMAIN 不是有效域名"
+      [[ "$configured_domain" == "$1" ]] || die "已有公网域名，初始化不会覆盖它"
+    fi
+    PUBLIC_DOMAIN="$1"
+  fi
   [[ -n "${PUBLIC_DOMAIN:-}" ]] || die "${DEFAULTS_FILE} 中必须设置 PUBLIC_DOMAIN"
   PUBLIC_DOMAIN="$(normalize_domain "$PUBLIC_DOMAIN")" || die "PUBLIC_DOMAIN 不是有效域名"
 
@@ -1039,7 +1048,12 @@ main() {
   check_supported_os
   acquire_main_lock
   need_basic_tools
-  load_defaults
+  local setup_domain=""
+  if [[ "${1:-}" == "--setup-domain" ]]; then
+    [[ $# == 2 ]] || die "用法：--setup-domain 公网域名"
+    setup_domain="$(normalize_domain "$2")" || die "公网域名无效"
+  fi
+  load_defaults "$setup_domain"
   ROTATE_CREDENTIALS="${ROTATE_CREDENTIALS:-0}"
   [[ "$ROTATE_CREDENTIALS" == "0" || "$ROTATE_CREDENTIALS" == "1" ]] \
     || die "ROTATE_CREDENTIALS 只能是 0 或 1"
@@ -1048,6 +1062,17 @@ main() {
   mapfile -t server_ips < <(get_public_ipv4_candidates)
   (( ${#server_ips[@]} > 0 )) || die "无法检测到可用的公网 IPv4（可能被阻断或处于 NAT 后）"
   require_domain_points_here "$PUBLIC_DOMAIN" "${server_ips[@]}"
+  if [[ -n "$setup_domain" ]]; then
+    [[ "$ROTATE_CREDENTIALS" == 0 ]] || die "初始化不能轮换已有凭据"
+    local default_tmp
+    default_tmp="$(mktemp "${DEFAULTS_FILE}.XXXXXX")"
+    if ! { awk '!/^[[:space:]]*PUBLIC_DOMAIN=/' "$DEFAULTS_FILE" &&
+           printf '\nPUBLIC_DOMAIN=%s\n' "$setup_domain"; } > "$default_tmp" ||
+       ! mv -f -- "$default_tmp" "$DEFAULTS_FILE"; then
+      rm -f -- "$default_tmp"
+      die "无法保存公网域名"
+    fi
+  fi
 
   echo "服务器公网 IPv4 候选: ${server_ips[*]}"
   echo "PUBLIC_DOMAIN: ${PUBLIC_DOMAIN}"

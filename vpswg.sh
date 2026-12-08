@@ -1728,6 +1728,10 @@ echo "==================== VPS WG 公钥 ===================="
 echo "${VPS_PUB}"
 echo "======================================================"
 echo
+# The combination installer prints its own pinned enrollment command.
+if [[ "${JIESHU_MENU_WG:-0}" == 1 ]]; then
+  exit 0
+fi
 echo "去 NAT 机原样执行下一行，按提示输入 Peer 名称和 VPS 域名或 IPv4："
 if [[ "$WG_PORT" == 51820 ]]; then
   printf "read -r -p 'Peer 名称: ' name && read -r -p 'VPS 域名或 IPv4: ' endpoint && bash /root/nat.sh add \"\$name\" \"\$endpoint\" '%s'\n" "$VPS_PUB"
