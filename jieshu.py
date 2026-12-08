@@ -238,9 +238,6 @@ class Deployment:
         if installed(name) and not old and options.get("retry_component") != name:
             print(f"保留已有 {label}，此安装由独立入口管理。")
             return
-        if installed(name) and name == "portbw":
-            print("保留现有 portbw 及限速。当前安装器没有不同版本的安全覆盖路径。")
-            return
         if options.get("plan_file"):
             options["retry_component"] = name
             save(self.pending, options)
@@ -289,6 +286,13 @@ class Deployment:
             atomic(BIN / "vless-abuse", data, 0o755)
         elif name == "portbw":
             ensure_iproute2()
+            if installed(name):
+                result = self.script("portbw-install.sh", "upgrade", check=False)
+                if result.returncode:
+                    print("portbw 更新未通过安全检查，保留现有版本。")
+                    return
+                self.record(name, settings)
+                return
             flags = ["--iface", options["wan"]] if options.get("wan") else []
             self.script("portbw-install.sh", "check", *flags)
             self.script("portbw-install.sh", "install", *flags)
@@ -472,10 +476,6 @@ class Deployment:
         changed = [name for name in selected if owned[name]["fingerprint"] != self.fingerprint(name)]
         if self.pending.exists():
             raise Failure("请先完成或取消待办计划。")
-        if "portbw" in changed:
-            print("保留现有 portbw 及限速。当前安装器没有不同版本的安全覆盖路径。")
-            selected.remove("portbw")
-            changed.remove("portbw")
         if changed:
             print("将检查更新的组件：" + "、".join(COMPONENTS[name][0] for name in changed))
             print("组件原有安装器可能重载相应服务；VLESS 主节点与 Xray 核心不在常规更新中重启。")

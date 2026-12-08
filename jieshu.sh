@@ -36,7 +36,7 @@ from pathlib import Path
 
 stage, target = map(Path, sys.argv[1:])
 files = set("""jieshu.sh jieshu.py jieshu-menu.py jieshu-admin.sh vless-abuse.py
-vless.sh vpswg.sh nat.sh natjichang.sh wg-reconcile.py traffic.py socks5-install.sh
+jieshu-portstate.py vless.sh vpswg.sh nat.sh natjichang.sh wg-reconcile.py traffic.py socks5-install.sh
 socks5.py socks5-traffic.py socks5-audit.py portbw.py portbw-install.sh portbw-tbf.service""".split())
 prepared = stage / "prepared"
 prepared.mkdir(mode=0o700)

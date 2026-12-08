@@ -19,7 +19,7 @@ fetch_cleanup(){
 }
 trap fetch_cleanup EXIT
 if [[ "$ACTION" != deps ]];then
-  if [[ -f "$DIR/socks5.py" && -f "$DIR/socks5-traffic.py" && -f "$DIR/socks5-audit.py" ]];then
+  if [[ -f "$DIR/jieshu-portstate.py" && -f "$DIR/socks5.py" && -f "$DIR/socks5-traffic.py" && -f "$DIR/socks5-audit.py" ]];then
     SRC_DIR="$DIR"
   else
     command -v curl >/dev/null || { echo '缺少 curl；请先安装 curl ca-certificates' >&2;exit 1; }
@@ -31,16 +31,18 @@ if [[ "$ACTION" != deps ]];then
       *) echo '拒绝未知源码分支，请使用 main 或 feature/socks5-access-audit' >&2; exit 1 ;;
     esac
     RAW="https://raw.githubusercontent.com/liucong552-art/jieshu/$S5_SOURCE_REF"
+    curl -fsSL --retry 3 --connect-timeout 10 --max-time 90 "$RAW/jieshu-portstate.py" -o "$FETCH_DIR/jieshu-portstate.py"
     curl -fsSL --retry 3 --connect-timeout 10 --max-time 90 "$RAW/socks5.py" -o "$FETCH_DIR/socks5.py"
     curl -fsSL --retry 3 --connect-timeout 10 --max-time 90 "$RAW/socks5-traffic.py" -o "$FETCH_DIR/socks5-traffic.py"
     curl -fsSL --retry 3 --connect-timeout 10 --max-time 90 "$RAW/socks5-audit.py" -o "$FETCH_DIR/socks5-audit.py"
     SRC_DIR="$FETCH_DIR"
     echo "[socks5] 从 jieshu/$S5_SOURCE_REF 下载三个 SOCKS5 模块..."
   fi
-  expected_core="379a18e58e2200e9cbf4dfbfc1143ec0840b884ceda127a985ad001a61ea8ee2"
+  expected_core="d9fed9edeb702779f2270d5e249ccaf202d37457b53dd2065130bde3b9cc04ad"
   expected_traffic="134bcd2a2ee8947bcad3bad09c6f0d50ea5474249701758c514a2294274deb23"
   expected_audit="3c6e1bb357959e12d04c9adf2ba0a99f51ca349c4b812f8b6981259843acf7c8"
   actual_audit="$(sha256sum "$SRC_DIR/socks5-audit.py" | awk '{print $1}')"
+  printf '%s  %s\n' "397d3dff362813b3bd2a56ce994d7cad2a12b242c54f89f5f86d08b875bea329" "$SRC_DIR/jieshu-portstate.py" | sha256sum -c --status || { echo '端口管理工具 SHA256 不匹配' >&2; exit 1; }
   actual_core="$(sha256sum "$SRC_DIR/socks5.py" | awk '{print $1}')"
   actual_traffic="$(sha256sum "$SRC_DIR/socks5-traffic.py" | awk '{print $1}')"
   [[ "$actual_audit" == "$expected_audit" ]] || { echo 'socks5-audit.py SHA256 不匹配；停止安装' >&2;exit 1; }
@@ -96,7 +98,7 @@ install -d -m 0755 /usr/local/lib/socks5-manager /usr/local/sbin
 install -d -m 0700 /run/socks5-manager
 exec 9>/run/socks5-manager/install.lock
 flock -w 120 9 || { echo 'SOCKS5 安装锁繁忙' >&2;exit 1; }
-TARGETS=(/usr/local/lib/socks5-manager/socks5.py /usr/local/lib/socks5-manager/traffic.py /usr/local/lib/socks5-manager/audit.py /usr/local/sbin/socks5 /usr/local/sbin/socks5-traffic)
+TARGETS=(/usr/local/lib/jieshu-portstate.py /usr/local/lib/socks5-manager/socks5.py /usr/local/lib/socks5-manager/traffic.py /usr/local/lib/socks5-manager/audit.py /usr/local/sbin/socks5 /usr/local/sbin/socks5-traffic)
 SUCCESS=0
 TX="$(mktemp -d /var/tmp/socks5-install.XXXXXX)"
 cleanup(){
@@ -141,6 +143,7 @@ atomic_install(){
   install -m "$mode" "$src" "$tmp"
   mv -f -- "$tmp" "$target"
 }
+atomic_install "$SRC_DIR/jieshu-portstate.py" /usr/local/lib/jieshu-portstate.py 0755
 atomic_install "$SRC_DIR/socks5.py" /usr/local/lib/socks5-manager/socks5.py 0700
 atomic_install "$SRC_DIR/socks5-traffic.py" /usr/local/lib/socks5-manager/traffic.py 0700
 atomic_install "$SRC_DIR/socks5-audit.py" /usr/local/lib/socks5-manager/audit.py 0700

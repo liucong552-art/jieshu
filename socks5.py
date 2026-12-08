@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import shutil
 import socket
@@ -1069,7 +1070,7 @@ def free_port(start,end,excluded=None,existing=None):
         if p not in occupied:return p
     raise Fail('没有空闲端口')
 
-def make_node(args,excluded=None):
+def make_node(args,excluded=None,blocked=None):
     s=settings();validate_iface(s['wan_if']);local_route(s['wan_if'])
     existing=nodes()
     tag=must_id(args.id or ('s5-'+time.strftime('%Y%m%d%H%M%S')+'-'+secrets.token_hex(2)))
@@ -1077,7 +1078,11 @@ def make_node(args,excluded=None):
     sec=num(args.seconds,'D',1,2147483647)
     start=num(args.port_start,'PORT_START',1024,65535)
     end=num(args.port_end,'PORT_END',start,65535)
-    port=num(args.port,'PORT',1024,65535) if args.port is not None else free_port(start,end,excluded,existing)
+    blocked = blocked or {}
+    port=num(args.port,'PORT',1024,65535) if args.port is not None else free_port(
+        start,end,set(excluded or ()) | set(blocked),existing)
+    if port in blocked:
+        raise Fail(f"端口 {port} 有占用或独立规则：{'、'.join(sorted(blocked[port]))}")
     for n in existing:
         if n['port']==port:raise Fail('端口已被 SOCKS5 账号占用')
     # Verify physical port availability (includes listeners outside module).
@@ -1120,7 +1125,7 @@ def rollback_new(n):
     systemctl('disable',service(n),required=False)
     if systemctl('is-active','--quiet',service(n),required=False) is not None:
         raise Fail('创建失败且进程仍运行，保留防护和状态，拒绝清理')
-    sockets=cmd(['ss','-ltnH'],required=False) or ''
+    sockets=cmd(['ss','-ltnH'])
     if any(re.search(r':'+str(n['port'])+r'\s',line+' ') for line in sockets.splitlines()):
         raise Fail('创建失败但端口仍在监听，保留防护与元数据')
     try:
@@ -1135,8 +1140,13 @@ def do_add(args):
         prepare_dirs();ensure_tables()
         failed=set();retries=num(args.max_start_retries,'MAX_START_RETRIES',1,100)
         for attempt in range(retries):
-            n=make_node(args,failed)
-            atomic_json(nodefile(n['id']),n)
+            helper = runpy.run_path("/usr/local/lib/jieshu-portstate.py")
+            try:
+                with helper["locked"]():
+                    n=make_node(args,failed,helper["inspect_ports"]())
+                    atomic_json(nodefile(n['id']),n)
+            except helper["PortError"] as error:
+                raise Fail(str(error)) from error
             try:
                 make_user(n,settings());verify_proxycfg(n)
                 apply_ip(n);apply_quota(n)
@@ -1275,13 +1285,17 @@ def socks_handshake(n):
 
 def do_del(n, *, stop_post=False):
     # Must run with manager lock, EXCEPT stop-post which can no-op if busy.
+    if n["phase"] != "deleting":
+        n["phase"] = "deleting"
+        atomic_json(nodefile(n["id"]), n)
     if not stop_post:
         systemctl('stop',service(n),required=False,timeout=25)
     if systemctl('is-active','--quiet',service(n),required=False) is not None:
         raise Fail('进程仍在运行，拒绝撤销 nft 防护')
-    openports=cmd(['ss','-ltnH'],required=False) or ''
+    openports=cmd(['ss','-ltnH'])
     if any(re.search(r':'+str(n['port'])+r'\s',line+' ') for line in openports.splitlines()):
         raise Fail('监听端口仍在使用，拒绝撤销 nft 防护')
+    cmd(["/usr/local/lib/jieshu-portstate.py", "cleanup", str(n["port"]), n["instance"]])
     # Remove quota and IP rules before deleting owner metadata so orphan
     # resources can still be found after partial failure.
     execute_batch(delete_block(TABLE_Q,n['port'],'s5m-q-'))
@@ -1395,12 +1409,14 @@ def operate(args):
         return display(port, num(args.days, 'DAYS', 1, 90), unit)
     if action=='run':
         n=node(args.id)
-        if n['expires']<=int(time.time()):return
+        if n['phase']=='deleting' or n['expires']<=int(time.time()):return
         if not ready(n):raise Fail('防护不完整，拒绝启动 SOCKS5')
         s=settings();validate_iface(s['wan_if']);local_route(s['wan_if'])
         verify_proxycfg(n)  # Never start 3proxy with a modified/unaudited ACL.
         seconds=max(0,n['expires']-int(time.time()))
         if not seconds:return
+        if (Path("/var/lib/jieshu/node-pauses") / str(n["port"])).is_file():
+            cmd(["/usr/local/lib/jieshu-portstate.py", "restore-pause", str(n["port"]), n["instance"]])
         # timeout enforces exact epoch while GC performs final cleanup.
         os.execv('/usr/bin/timeout',['timeout','--foreground',str(seconds),BIN,str(proxycfg(args.id))])
     if action=='stop-post':
@@ -1430,11 +1446,11 @@ def operate(args):
             for n in nodes():
                 try:
                     if action=='gc':
-                        if n['expires']<=int(time.time()):do_del(n)
+                        if n['phase']=='deleting' or n['expires']<=int(time.time()):do_del(n)
                     elif action=='save':save_quota(n)
                     elif action=='reset':quota_reset(n)
                     elif action in ('restore','watch'):
-                        if n['expires']<=int(time.time()):do_del(n);continue
+                        if n['phase']=='deleting' or n['expires']<=int(time.time()):do_del(n);continue
                         if n['phase']=='creating':
                             # Crash during creation: never turn a credential that
                             # the owner never received into a live proxy account.
@@ -1489,6 +1505,7 @@ def operate(args):
         ensure_tables()
         n=resolve_node(args.id)
         if action=='del':return do_del(n)
+        if n['phase']=='deleting':raise Fail('节点正在等待永久清理')
         if action=='ip-set':
             limit=num(args.ip_limit,'IP_LIMIT',1,65535)
             seconds=num(args.sticky if args.sticky is not None else n['sticky'],'STICKY',1,2147483647)

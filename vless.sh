@@ -161,6 +161,27 @@ check_supported_os
 need_basic_tools
 install_defaults
 
+PORT_TOOL=/usr/local/lib/jieshu-portstate.py
+PORT_TOOL_HASH="397d3dff362813b3bd2a56ce994d7cad2a12b242c54f89f5f86d08b875bea329"
+if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$PORT_TOOL" | sha256sum -c --status; then
+  source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  install -d -m 0755 /usr/local/lib
+  port_stage="$(mktemp /usr/local/lib/.jieshu-portstate.XXXXXXXX)"
+  if [[ -f "$source_dir/jieshu-portstate.py" ]]; then
+    cp -- "$source_dir/jieshu-portstate.py" "$port_stage"
+  elif ! curl --proto '=https' -fsSL --retry 3 --max-time 30 \
+       https://raw.githubusercontent.com/liucong552-art/jieshu/main/jieshu-portstate.py -o "$port_stage"; then
+    rm -f -- "$port_stage"
+    die "无法下载端口管理工具"
+  fi
+  if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$port_stage" | sha256sum -c --status; then
+    rm -f -- "$port_stage"
+    die "端口管理工具与安装器版本不匹配"
+  fi
+  chmod 0755 "$port_stage"
+  mv -f -- "$port_stage" "$PORT_TOOL"
+fi
+
 install -d -m 755 /run/lock
 exec 9>/run/lock/vless-reality-bundle-install.lock
 flock -w 300 9 || die "VLESS 安装锁繁忙"
@@ -4694,6 +4715,10 @@ if [[ "$FORCE" != "1" && -f "$META" ]]; then
   fi
 fi
 
+if [[ -f "$META" && "$(vr_meta_get "$META" DELETE_PENDING)" != 1 ]]; then
+  vr_meta_commit_fields "$META" DELETE_PENDING=1 || exit 1
+fi
+
 if systemctl list-unit-files "$UNIT_NAME" >/dev/null 2>&1 || [[ -f "$UNIT_FILE" ]]; then
   # ExecStopPost runs while this very unit is still "deactivating".  Calling
   # systemctl stop on ourselves from that hook would wait for the hook and can
@@ -4721,9 +4746,14 @@ if systemctl list-unit-files "$UNIT_NAME" >/dev/null 2>&1 || [[ -f "$UNIT_FILE" 
   systemctl disable "$UNIT_NAME" >/dev/null 2>&1 || true
   systemctl reset-failed "$UNIT_NAME" >/dev/null 2>&1 || true
 fi
-if [[ "$PORT" =~ ^[0-9]+$ ]] && vr_port_is_listening "$PORT"; then
+if [[ "$PORT" =~ ^[0-9]+$ ]] && { ! ss -ltnH >/dev/null || vr_port_is_listening "$PORT"; }; then
   echo "⚠️  ${TAG} 的端口 ${PORT} 仍在监听；拒绝撤销 nftables 防护" >&2
   exit 1
+fi
+
+if [[ "$PORT" =~ ^[0-9]+$ && -f "$META" && -x /usr/local/lib/jieshu-portstate.py ]]; then
+  owner="$(printf '%s\0%s\0%s' "$TAG" "$(vr_meta_get "$META" CREATE_EPOCH)" "$(vr_meta_get "$META" UUID)" | sha256sum)"
+  /usr/local/lib/jieshu-portstate.py cleanup "$PORT" "${owner:0:32}" || exit 1
 fi
 
 if [[ "$PORT" =~ ^[0-9]+$ ]]; then
@@ -4803,7 +4833,7 @@ for meta in "$VR_TEMP_STATE_DIR"/*.env; do
   vr_is_valid_temp_tag "$TAG" || { rc=1; continue; }
   [[ "$TAG" == "$(basename "$meta" .env)" ]] || { rc=1; continue; }
   [[ "$EXPIRE_EPOCH" =~ ^[0-9]+$ ]] || continue
-  if (( EXPIRE_EPOCH <= NOW )); then
+  if [[ "$(vr_meta_get "$meta" DELETE_PENDING)" == 1 ]] || (( EXPIRE_EPOCH <= NOW )); then
     FORCE=1 VR_TEMP_LOCK_HELD=1 /usr/local/sbin/vless_cleanup_one.sh "$TAG" || rc=1
   fi
 done
@@ -4998,9 +5028,19 @@ ATTEMPT=0
 while (( ATTEMPT < MAX_START_RETRIES )); do
   ATTEMPT=$((ATTEMPT + 1))
 
+  exec 6>/run/lock/jieshu-ports.lock
+  flock -w 15 6 || vr_die "端口管理锁繁忙"
+  blocked_ports="$(/usr/local/lib/jieshu-portstate.py blocked)" || vr_die "无法核对端口状态"
+  if [[ "$PORT_START" == "$PORT_END" ]]; then
+    /usr/local/lib/jieshu-portstate.py check "$PORT_START" || vr_die "指定端口无法使用"
+  fi
   mapfile -t USED_PORTS < <(collect_used_ports | awk '/^[0-9]+$/ {print}' | sort -n -u)
   declare -A USED=()
   for p in "${USED_PORTS[@]}"; do USED["$p"]=1; done
+  while IFS= read -r blocked; do
+    [[ "$blocked" =~ ^[0-9]+$ ]] && USED["$blocked"]=1
+  done <<< "$blocked_ports"
+
   for p in "${!FAILED_PORTS[@]}"; do USED["$p"]=1; done
 
   PORT=""
@@ -5047,6 +5087,7 @@ while (( ATTEMPT < MAX_START_RETRIES )); do
     "PQ_LIMIT_BYTES=${PQ_LIMIT_BYTES}" \
     "IP_LIMIT=${IP_LIMIT}" \
     "IP_STICKY_SECONDS=${IP_STICKY_SECONDS}"
+  flock -u 6
 
   cat >"$UNIT_FILE" <<UNIT
 [Unit]
@@ -5701,6 +5742,10 @@ for meta in "$VR_TEMP_STATE_DIR"/*.env; do
     continue
   fi
 
+  if [[ "$(vr_meta_get "$meta" DELETE_PENDING)" == 1 ]]; then
+    FORCE=1 VR_TEMP_LOCK_HELD=1 /usr/local/sbin/vless_cleanup_one.sh "$tag" || rc=1
+    continue
+  fi
   if ! vr_pq_complete_renewal "$meta"; then rc=1; continue; fi
   expire="$(vr_meta_get "$meta" EXPIRE_EPOCH)"
   if (( expire <= now )); then
@@ -5854,6 +5899,7 @@ else
     || vr_die "端口 ${PORT} 的协议族隔离未就绪，等待 watchdog 修复"
 fi
 
+[[ "$(vr_meta_get "$META" DELETE_PENDING)" != 1 ]] || exit 0
 EXPIRE_EPOCH="$(vr_meta_get "$META" EXPIRE_EPOCH || true)"
 [[ "$EXPIRE_EPOCH" =~ ^[0-9]+$ ]] || vr_die "bad EXPIRE_EPOCH in ${META}"
 
@@ -5873,6 +5919,10 @@ if [[ "$(vr_meta_get "$META" LANDING 2>/dev/null || true)" == "nat" ]]; then
     /usr/local/sbin/jieshu-wg proxy-config "$CFG" "$RUNTIME_CFG" "$MARK"
     CFG="$RUNTIME_CFG"
   fi
+fi
+if [[ -f "/var/lib/jieshu/node-pauses/$PORT" ]]; then
+  owner="$(printf '%s\0%s\0%s' "$TAG" "$(vr_meta_get "$META" CREATE_EPOCH)" "$(vr_meta_get "$META" UUID)" | sha256sum)"
+  /usr/local/lib/jieshu-portstate.py restore-pause "$PORT" "${owner:0:32}"
 fi
 exec timeout --foreground "$REMAIN" "$XRAY_BIN" run -config "$CFG"
 __VR_FILE_27__

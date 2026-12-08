@@ -439,9 +439,19 @@ declare -A FAILED_PORTS=()
 ATTEMPT=0
 while (( ATTEMPT < MAX_START_RETRIES )); do
   ATTEMPT=$((ATTEMPT + 1))
+  exec 6>/run/lock/jieshu-ports.lock
+  flock -w 15 6 || vr_die "端口管理锁繁忙"
+  blocked_ports="$(/usr/local/lib/jieshu-portstate.py blocked)" || vr_die "无法核对端口状态"
+  if [[ "$PORT_START" == "$PORT_END" ]]; then
+    /usr/local/lib/jieshu-portstate.py check "$PORT_START" || vr_die "指定端口无法使用"
+  fi
   mapfile -t USED_PORTS < <(collect_used_ports | awk '/^[0-9]+$/ {print}' | sort -n -u)
   declare -A USED=()
   for p in "${USED_PORTS[@]}"; do USED["$p"]=1; done
+  while IFS= read -r blocked; do
+    [[ "$blocked" =~ ^[0-9]+$ ]] && USED["$blocked"]=1
+  done <<< "$blocked_ports"
+
   for p in "${!FAILED_PORTS[@]}"; do USED["$p"]=1; done
 
   PORT=""
@@ -462,6 +472,7 @@ while (( ATTEMPT < MAX_START_RETRIES )); do
 
   write_nat_config "$CFG" "$LISTEN_ADDR" "$PORT" "$UUID" "$SHORT_ID"
   if ! vr_test_xray_config "$CFG" /usr/local/bin/xray; then
+    flock -u 6
     rollback_current; FAILED_PORTS["$PORT"]=1; continue
   fi
 
@@ -474,6 +485,7 @@ while (( ATTEMPT < MAX_START_RETRIES )); do
     "IP_LIMIT=${IP_LIMIT}" "IP_STICKY_SECONDS=${IP_STICKY_SECONDS}" "LANDING=nat" \
     "WG_IF=${WG_IF}" "MARK=${MARK_DEC}" "TABLE_ID=${TABLE_ID}" "RULE_PRIORITY=${RULE_PRIORITY}" \
     "HANDSHAKE_MAX=${HANDSHAKE_MAX}"
+  flock -u 6
 
   cat >"$UNIT_FILE" <<UNIT
 [Unit]

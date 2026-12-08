@@ -190,6 +190,14 @@ def create_node(app, api):
                     api.save(path, templates)
 
 
+POLICY = "/usr/local/lib/jieshu-portstate.py"
+
+
+def owned_command(api, port, *args, env=None):
+    owner = api.run(POLICY, "identity", port, capture=True)
+    api.run(POLICY, "manage", port, owner, *args, env=env)
+
+
 def firewall(app, api, selected_port=None):
     rows = [("查看端口封禁", "pause-list"), ("查看来源黑名单", "black-list"),
             ("查看来源白名单", "white-list"), ("封禁端口", "pause"), ("恢复端口", "unpause"),
@@ -220,7 +228,13 @@ def firewall(app, api, selected_port=None):
                    IPS6=" ".join(str(ipaddress.IPv6Address(item)) for item in v6))
     action_label = dict((action, label) for label, action in rows)[operation]
     if api.confirm(f"{action_label}，目标本机端口 {p}，继续？"):
-        app.script("jieshu-admin.sh", operation, env=env)
+        if selected_port and operation == "pause":
+            owner = api.run(POLICY, "identity", p, capture=True)
+            api.run(POLICY, "pause", p, owner)
+        elif selected_port and operation in ("white-set", "black-add"):
+            owned_command(api, p, "bash", app.source / "jieshu-admin.sh", operation, env=env)
+        else:
+            app.script("jieshu-admin.sh", operation, env=env)
 
 
 def limiter(api, selected_port=None):
@@ -236,11 +250,16 @@ def limiter(api, selected_port=None):
         api.run("journalctl", "--no-pager", "-u", "portbw-tbf.service", "-n", "80")
         return
     p = selected_port or integer(api, "限制的本机端口", 1, 65535)
-    if action == "set":
-        api.run("portbw", "set", p, decimal(api, "上传 Mbps"), decimal(api, "下载 Mbps"))
-    elif action == "auto":
-        api.run("portbw", "auto", "set", p, "--up", "40", "--down", "40", "--trigger", "100",
-                "--after", "45s", "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s")
+    if action in ("set", "auto"):
+        if action == "set":
+            args = ["portbw", "set", p, decimal(api, "上传 Mbps"), decimal(api, "下载 Mbps")]
+        else:
+            args = ["portbw", "auto", "set", p, "--up", "40", "--down", "40", "--trigger", "100",
+                    "--after", "45s", "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s"]
+        if selected_port:
+            owned_command(api, p, *args)
+        else:
+            api.run(*args)
     elif api.confirm(f"调整端口 {p} 的限速？"):
         api.run(*(["portbw", "auto", "off", p] if action == "off" else ["portbw", "del", p]))
 
@@ -335,9 +354,9 @@ def manage_node(app, api):
             else:
                 api.run("vless_cleanup_one.sh", name, env={"FORCE": "1"})
     elif action == "firewall":
-        firewall(app, api, p)
+        firewall(app, api, p if not node['main'] else None)
     elif action == "limit":
-        limiter(api, p)
+        limiter(api, p if not node['main'] else None)
 
 
 def wg_manage(app, api):
