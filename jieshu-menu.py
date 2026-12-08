@@ -255,7 +255,7 @@ def manage_node(app, api):
         return
     p, name, socks = node["port"], node["id"], node["kind"] == "socks5"
     actions = [("查看详情", "show"), ("查看连接链接", "link"),
-               ("设置配额", "quota"), ("取消配额", "quota-del"),
+               ("设置总配额并清零", "quota"), ("取消配额", "quota-del"),
                ("查询 IP 限制或占位", "ips"), ("设置 IP 限制", "ip-set"),
                ("取消 IP 限制", "ip-del"), ("防火墙限制", "firewall")]
     if api.installed("socks5-traffic" if socks else "vless-traffic"):
@@ -265,9 +265,10 @@ def manage_node(app, api):
     if api.installed("portbw"):
         actions.append(("端口限速", "limit"))
     if not node["main"]:
-        actions.append(("删除节点", "delete"))
-    if not socks and not node["main"]:
-        actions.extend([("重置配额已用流量", "quota-reset"), ("修改本期剩余流量", "quota-remaining")])
+        actions.extend([("延长有效期", "renew"), ("仅清零已用流量", "quota-clear"),
+                        ("修改本期剩余流量", "quota-remaining"), ("删除节点", "delete")])
+        if not socks:
+            actions.append(("重设总配额并保留周期", "quota-reset"))
     action = choose(f"管理 {name} · {p}", actions)
     if action == "show":
         api.run("socks5", "show", name) if socks else api.run(
@@ -299,11 +300,23 @@ def manage_node(app, api):
     elif action == "quota-del":
         if api.confirm(f"解除 {name} 的配额并清除本期配额状态？"):
             api.run(*(["socks5", "pq-del", name] if socks else ["pq_del.sh", p]))
-    elif action in ("quota-reset", "quota-remaining"):
-        value = decimal(api, "重置后配额 GiB" if action == "quota-reset" else "本期剩余 GiB")
-        if api.confirm(f"为 {name} 执行此次配额变更？"):
-            env = {"PORT": p, "GIB" if action == "quota-reset" else "LEFT_GIB": value}
-            app.script("jieshu-admin.sh", action, env=env)
+    elif action == "renew":
+        unit = choose("续期时长单位", [("分钟", 60), ("小时", 3600), ("天", 86400)])
+        if unit:
+            seconds = str(int(integer(api, "延长时长", 1, 2147483647 // unit)) * unit)
+            if api.confirm(f"从端口 {p} 的原到期时间延长 {seconds} 秒？运行中的目标节点可能短暂断开。"):
+                args = ["socks5", "renew", name] if socks else ["vless_extend.sh", p]
+                api.run(*args, seconds, "--confirm")
+    elif action in ("quota-reset", "quota-remaining", "quota-clear"):
+        value = "" if action == "quota-clear" else decimal(
+            api, "重置后配额 GiB" if action == "quota-reset" else "本期剩余 GiB")
+        if api.confirm(f"为端口 {p} 执行此次配额变更？原周期与每日真实流量记录保留。"):
+            if socks:
+                api.run("socks5", "pq-clear" if action == "quota-clear" else "pq-remaining", name,
+                        *([value] if value else []), "--confirm-reset")
+            else:
+                env = {"PORT": p, "LEFT_GIB" if action == "quota-remaining" else "GIB": value}
+                app.script("jieshu-admin.sh", "quota-reset" if action == "quota-clear" else action, env=env)
     elif action == "audit":
         days = integer(api, "查询天数", 1, 90, default="7")
         if socks:

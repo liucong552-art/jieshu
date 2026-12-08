@@ -1309,6 +1309,7 @@ MODULE_TARGETS=(
   /usr/local/lib/vless-reality/watchdog-batch.py
   /usr/local/sbin/iplimit_restore_all.sh
   /usr/local/sbin/pq_add.sh
+  /usr/local/sbin/vless_extend.sh
   /usr/local/sbin/pq_audit.sh
   /usr/local/sbin/pq_del.sh
   /usr/local/sbin/ip_set.sh
@@ -2146,6 +2147,17 @@ vr_write_meta() {
     rm -f "$tmp"
     return 1
   fi
+}
+
+vr_meta_commit_fields() {
+  local file="$1" item key
+  shift
+  local -A VR_META=()
+  local -a rows=()
+  vr_meta_read "$file" || return 1
+  for item in "$@"; do VR_META["${item%%=*}"]="${item#*=}"; done
+  for key in "${!VR_META[@]}"; do rows+=("$key=${VR_META[$key]}"); done
+  vr_write_meta "$file" "${rows[@]}" && sync -f "$file"
 }
 
 vr_port_is_listening() {
@@ -3443,6 +3455,60 @@ vr_pq_write_meta() {
     "REBUILD_PENDING=${rebuild_pending}"
 }
 
+# Print interval and next deadline; the node's creation time is the schedule anchor.
+vr_pq_cycle() {
+  local created="$1" expire="$2" interval="${3:-0}" next="${4:-0}" now="${5:-$(date +%s)}"
+  if (( expire - created <= 2592000 )); then
+    printf '0 0\n'
+  elif [[ "$interval" == 2592000 && "$next" =~ ^[1-9][0-9]{0,11}$ ]]; then
+    printf '2592000 %s\n' "$next"
+  else
+    (( now >= created )) || return 1
+    printf '2592000 %s\n' "$((created + ((now - created) / 2592000 + 1) * 2592000))"
+  fi
+}
+
+# The temp lock is held by the caller. Replaying a durable deadline never adds
+# another extension. Do not rebuild counters as part of an expiry change.
+vr_pq_complete_renewal() {
+  local meta="$1" next_expire start port tag q pending owner opened=0 interval next schedule
+  next_expire="$(vr_meta_get "$meta" RENEW_EXPIRE_EPOCH)" || return 1
+  [[ -z "$next_expire" || "$next_expire" == 0 ]] && return 0
+  [[ "$next_expire" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+  port="$(vr_meta_get "$meta" PORT)"
+  tag="$(vr_meta_get "$meta" TAG)"
+  start="$(vr_meta_get "$meta" CREATE_EPOCH)"
+  [[ "$start" =~ ^[1-9][0-9]{0,11}$ && "$port" =~ ^[0-9]{1,5}$ ]] || return 1
+  if [[ "${VR_PQ_LOCK_HELD:-0}" != 1 ]]; then opened=1; vr_pq_lock; fi
+  q="$(vr_quota_meta_file "$port")"
+  local rc=0
+  if [[ -n "$(vr_meta_get "$meta" PQ_LIMIT_BYTES)" ]]; then
+    pending="$(vr_meta_get "$q" REBUILD_PENDING || true)"
+    owner="$(vr_meta_get "$q" OWNER_TAG || true)"
+    if [[ "$owner" != "$tag" || "$pending" == 1 ]]; then
+      rc=1
+    else
+      interval="$(vr_meta_get "$q" RESET_INTERVAL_SECONDS)"
+      next="$(vr_meta_get "$q" NEXT_RESET_EPOCH)"
+      if schedule="$(vr_pq_cycle "$start" "$next_expire" "$interval" "$next")"; then
+        read -r interval next <<<"$schedule"
+        vr_meta_commit_fields "$q" "EXPIRE_EPOCH=$next_expire" "DURATION_SECONDS=$((next_expire-start))" \
+          "RESET_INTERVAL_SECONDS=$interval" "NEXT_RESET_EPOCH=$next" || rc=1
+      else
+        rc=1
+      fi
+    fi
+  elif [[ -e "$q" ]]; then
+    rc=1
+  fi
+  if (( rc == 0 )); then
+    vr_meta_commit_fields "$meta" "EXPIRE_EPOCH=$next_expire" "DURATION_SECONDS=$((next_expire-start))" \
+      RENEW_EXPIRE_EPOCH=0 || rc=1
+  fi
+  if (( opened )); then vr_pq_unlock; fi
+  return "$rc"
+}
+
 vr_pq_add_managed_port() {
   local port="$1" original_bytes="$2" owner_kind="${3:-manual}" owner_tag="${4:-}" duration_seconds="${5:-0}" expire_epoch="${6:-0}"
   [[ "$port" =~ ^[0-9]+$ ]] || vr_die "端口必须为整数"
@@ -3452,13 +3518,24 @@ vr_pq_add_managed_port() {
   vr_pq_lock
   vr_pq_ensure_base || return 1
 
-  local created_epoch interval_seconds next_reset_epoch
+  local created_epoch interval_seconds=0 next_reset_epoch=0 existing_interval existing_next schedule q meta
   created_epoch="$(date +%s)"
-  interval_seconds=0
-  next_reset_epoch=0
-  if [[ "$duration_seconds" =~ ^[0-9]+$ ]] && (( duration_seconds > 2592000 )); then
-    interval_seconds=2592000
-    next_reset_epoch=$((created_epoch + interval_seconds))
+  if [[ "$owner_kind" == temp && -n "$owner_tag" ]]; then
+    meta="$(vr_temp_meta_file "$owner_tag")"
+    vr_pq_complete_renewal "$meta" || return 1
+    created_epoch="$(vr_meta_get "$meta" CREATE_EPOCH)"
+    expire_epoch="$(vr_meta_get "$meta" EXPIRE_EPOCH)"
+    [[ "$created_epoch" =~ ^[1-9][0-9]{0,11}$ && "$expire_epoch" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+    (( expire_epoch > $(date +%s) && expire_epoch > created_epoch )) || return 1
+    duration_seconds=$((expire_epoch-created_epoch))
+    q="$(vr_quota_meta_file "$port")"
+    if [[ -f "$q" ]]; then
+      [[ "$(vr_meta_get "$q" OWNER_TAG)" == "$owner_tag" && "$(vr_meta_get "$q" REBUILD_PENDING)" != 1 ]] || return 1
+      existing_interval="$(vr_meta_get "$q" RESET_INTERVAL_SECONDS)"
+      existing_next="$(vr_meta_get "$q" NEXT_RESET_EPOCH)"
+    fi
+    schedule="$(vr_pq_cycle "$created_epoch" "$expire_epoch" "${existing_interval:-0}" "${existing_next:-0}")" || return 1
+    read -r interval_seconds next_reset_epoch <<<"$schedule"
   fi
 
   (
@@ -3573,6 +3650,11 @@ vr_pq_reset_due_one() {
   original="$(vr_meta_get "$meta" ORIGINAL_LIMIT_BYTES || true)"
   owner_kind="$(vr_meta_get "$meta" OWNER_KIND || true)"
   owner_tag="$(vr_meta_get "$meta" OWNER_TAG || true)"
+  local renewal
+  if [[ "$owner_kind" == temp && -n "$owner_tag" ]]; then
+    renewal="$(vr_meta_get "$(vr_temp_meta_file "$owner_tag")" RENEW_EXPIRE_EPOCH || true)"
+    [[ -z "$renewal" || "$renewal" == 0 ]] || return 0
+  fi
   duration_seconds="$(vr_meta_get "$meta" DURATION_SECONDS || true)"
   expire_epoch="$(vr_meta_get "$meta" EXPIRE_EPOCH || true)"
   interval_seconds="$(vr_meta_get "$meta" RESET_INTERVAL_SECONDS || true)"
@@ -4017,8 +4099,8 @@ fi
 (
   trap '' INT TERM HUP
   if [[ -n "$TEMP_META" ]]; then
-    # 手工改配额仍绑定临时节点以便到期清理，但不自动开启 30 天重置。
-    vr_pq_add_managed_port "$PORT" "$BYTES" temp "$TEMP_TAG" 0 0
+    # 临时节点总配额使用原创建时间和有效期确定重置计划。
+    vr_pq_add_managed_port "$PORT" "$BYTES" temp "$TEMP_TAG" || exit 1
     vr_meta_upsert "$TEMP_META" PQ_LIMIT_BYTES "$BYTES"
     vr_meta_upsert "$TEMP_META" PQ_GIB "$GIB"
   else
@@ -4026,12 +4108,60 @@ fi
   fi
 )
 if [[ -n "$TEMP_TAG" ]]; then
-  echo "✅ 已为临时节点 ${TEMP_TAG}（端口 ${PORT}）手工设置总配额 $(vr_human_bytes "$BYTES")；不启用 30 天自动重置"
+  echo "✅ 已为临时节点 ${TEMP_TAG}（端口 ${PORT}）手工设置总配额 $(vr_human_bytes "$BYTES")；按原节点周期执行自动重置"
 else
   echo "✅ 已为端口 ${PORT} 设置总配额 $(vr_human_bytes "$BYTES")"
 fi
 __VR_FILE_15__
 chmod 755 '/usr/local/sbin/pq_add.sh'
+
+cat >'/usr/local/sbin/vless_extend.sh' <<'__VR_EXTEND__'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source /usr/local/lib/vless-reality/common.sh
+source /usr/local/lib/vless-reality/quota-lib.sh
+[[ $# == 3 && "$3" == --confirm ]] || vr_die "用法: vless_extend.sh 端口 增加秒数 --confirm（运行中的节点会短暂重启）"
+PORT="$1"
+SECONDS_ADD="$2"
+[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ && "$SECONDS_ADD" =~ ^[1-9][0-9]{0,9}$ ]] || vr_die "端口或增加秒数无效"
+(( PORT <= 65535 && SECONDS_ADD <= 2147483647 )) || vr_die "参数超出范围"
+vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "节点锁繁忙"
+export VR_TEMP_LOCK_HELD=1
+meta="$(vr_temp_meta_by_port "$PORT")"
+[[ -n "$meta" ]] || vr_die "未找到临时节点"
+[[ "$(vr_meta_get "$meta" DELETE_PENDING)" != 1 ]] || vr_die "节点正在删除"
+tag="$(vr_meta_get "$meta" TAG)"
+old="$(vr_meta_get "$meta" EXPIRE_EPOCH)"
+start="$(vr_meta_get "$meta" CREATE_EPOCH)"
+pending="$(vr_meta_get "$meta" RENEW_EXPIRE_EPOCH)"
+grace="$(vr_meta_get "$meta" WATCHDOG_GRACE_START_EPOCH)"
+[[ "$old" =~ ^[1-9][0-9]{0,11}$ && "$start" =~ ^[1-9][0-9]{0,11}$ ]] || vr_die "节点时限字段异常"
+now="$(date +%s)"
+if [[ "$grace" =~ ^[1-9][0-9]{0,11}$ ]] && (( now-grace >= 259200 )); then
+  vr_die "节点已超过 WG 故障宽限期"
+fi
+if [[ -z "$pending" || "$pending" == 0 ]]; then
+  (( old > now && start <= now && old+SECONDS_ADD-start <= 2147483647 )) || vr_die "节点已到期或累计时长超出范围"
+  vr_pq_lock
+  q="$(vr_quota_meta_file "$PORT")"
+  if [[ -n "$(vr_meta_get "$meta" PQ_LIMIT_BYTES)" ]]; then
+    [[ "$(vr_meta_get "$q" OWNER_TAG || true)" == "$tag" &&
+       "$(vr_meta_get "$q" REBUILD_PENDING || true)" != 1 ]] || vr_die "配额归属不明确或处于恢复中"
+  else
+    [[ ! -e "$q" ]] || vr_die "存在无法归属的配额文件"
+  fi
+  vr_meta_commit_fields "$meta" "RENEW_EXPIRE_EPOCH=$((old+SECONDS_ADD))"
+  vr_pq_complete_renewal "$meta" || vr_die "续期已记录，等待恢复"
+  vr_pq_unlock
+else
+  vr_pq_complete_renewal "$meta" || vr_die "上次续期仍待恢复"
+fi
+if [[ -z "$grace" || "$grace" == 0 ]] && systemctl is-active --quiet "${tag}.service"; then
+  systemctl restart "${tag}.service" || vr_die "新期限已提交，节点启动失败，由看门狗继续恢复"
+fi
+printf '续期完成，到期（北京时间）：%s\n' "$(vr_beijing_time "$(vr_meta_get "$meta" EXPIRE_EPOCH)")"
+__VR_EXTEND__
+chmod 755 '/usr/local/sbin/vless_extend.sh'
 
 cat >'/usr/local/sbin/pq_audit.sh' <<'__VR_FILE_16__'
 #!/usr/bin/env bash
@@ -4554,6 +4684,7 @@ if (( FROM_STOP_POST == 1 )) && [[ "$FORCE" != "1" ]] && [[ "$PORT" =~ ^[0-9]+$ 
 fi
 
 if [[ "$FORCE" != "1" && -f "$META" ]]; then
+  vr_pq_complete_renewal "$META" || exit 1
   EXPIRE_EPOCH="$(vr_meta_get "$META" EXPIRE_EPOCH || true)"
   if [[ "$EXPIRE_EPOCH" =~ ^[0-9]+$ ]]; then
     NOW="$(date +%s)"
@@ -4647,6 +4778,7 @@ trap 'echo "❌ ${BASH_SOURCE[0]}:${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
 # shellcheck disable=SC1091
 source /usr/local/lib/vless-reality/common.sh
+source /usr/local/lib/vless-reality/quota-lib.sh
 
 vr_ensure_runtime_dirs
 if [[ "${VR_TEMP_LOCK_HELD:-0}" != "1" ]]; then
@@ -4665,6 +4797,7 @@ NOW="$(date +%s)"
 rc=0
 for meta in "$VR_TEMP_STATE_DIR"/*.env; do
   [[ -f "$meta" ]] || continue
+  vr_pq_complete_renewal "$meta" || { rc=1; continue; }
   TAG="$(vr_meta_get "$meta" TAG || true)"
   EXPIRE_EPOCH="$(vr_meta_get "$meta" EXPIRE_EPOCH || true)"
   vr_is_valid_temp_tag "$TAG" || { rc=1; continue; }
@@ -5568,6 +5701,8 @@ for meta in "$VR_TEMP_STATE_DIR"/*.env; do
     continue
   fi
 
+  if ! vr_pq_complete_renewal "$meta"; then rc=1; continue; fi
+  expire="$(vr_meta_get "$meta" EXPIRE_EPOCH)"
   if (( expire <= now )); then
     FORCE=1 VR_TEMP_LOCK_HELD=1 /usr/local/sbin/vless_cleanup_one.sh "$tag" || rc=1
     continue
@@ -5830,7 +5965,7 @@ for generated_script in \
   /usr/local/lib/vless-reality/iplimit-lib.sh \
   /usr/local/lib/vless-reality/quota-lib.sh \
   /usr/local/sbin/iplimit_restore_all.sh \
-  /usr/local/sbin/pq_add.sh /usr/local/sbin/pq_audit.sh /usr/local/sbin/pq_del.sh \
+  /usr/local/sbin/pq_add.sh /usr/local/sbin/pq_audit.sh /usr/local/sbin/pq_del.sh /usr/local/sbin/vless_extend.sh \
   /usr/local/sbin/ip_set.sh /usr/local/sbin/ip_del.sh \
   /usr/local/sbin/pq_reset_due.sh /usr/local/sbin/pq_restore_all.sh /usr/local/sbin/pq_save_state.sh \
   /usr/local/sbin/vless_audit.sh /usr/local/sbin/vless_cleanup_one.sh \

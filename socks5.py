@@ -592,6 +592,41 @@ def save_quota(n):
         ensure_block(n); raise
     n['pending']=False; atomic_json(nodefile(n['id']),n)
 
+def quota_deadline(created, expires, current=0, now=None):
+    if expires - created <= D30:
+        return 0
+    if current:
+        return current
+    now = int(time.time()) if now is None else now
+    return created + max(1, (now - created) // D30 + 1) * D30
+
+
+def update_expiry(n, seconds):
+    now = int(time.time())
+    if n["expires"] <= now or n["phase"] != "active":
+        raise Fail("节点已到期或正在处理，无法续期")
+    if n.get("pending") or n.get("pending_ip"):
+        raise Fail("节点有待恢复的防护事务，请先恢复")
+    expires = n["expires"] + seconds
+    duration = expires - n["created"]
+    if not 0 < duration <= 2147483647:
+        raise Fail("累计有效期超出范围")
+    active = systemctl("is-active", "--quiet", service(n), required=False) is not None
+    if active and not ready(n):
+        raise Fail("运行中的节点防护异常，拒绝重启")
+    if n["quota"] is not None:
+        n["quota"]["reset_at"] = quota_deadline(n["created"], expires, n["quota"].get("reset_at") or 0, now)
+    n.update(expires=expires, seconds=duration)
+    atomic_json(nodefile(n["id"]), n)
+    if active:
+        # stop-post takes the manager lock non-blocking, and run reads the new deadline.
+        try:
+            systemctl("restart", service(n))
+        except Fail as error:
+            raise Fail("续期已提交，服务重启未完成，原看门狗将继续恢复。") from error
+    print("续期完成，新到期（北京时间）:", dt.datetime.fromtimestamp(expires, dt.timezone(dt.timedelta(hours=8))))
+
+
 def quota_reset(n,now=None):
     now=int(time.time()) if now is None else now
     q=n['quota']
@@ -1056,7 +1091,7 @@ def make_node(args,excluded=None):
         pub=num(args.public_port,'PUBLIC_PORT',1,65535)
     else:pub=port
     passwd=secrets.token_urlsafe(24).replace('-','A').replace('_','B')
-    q=({'original':limit,'saved':0,'reset_at':epoch+D30 if sec>D30 else 0} if limit else None)
+    q=({'original':limit,'saved':0,'reset_at':quota_deadline(epoch, epoch+sec, now=epoch)} if limit else None)
     n={'id':tag,'instance':secrets.token_hex(16),'port':port,'public_port':pub,
        'public_host':args.host or s['host'],'username':'u'+secrets.token_hex(8),
        'password':passwd,'created':epoch,'expires':epoch+sec,'seconds':sec,
@@ -1469,12 +1504,34 @@ def operate(args):
             print(f'端口 {n["port"]} 来源 IP 占用：{count if count is not None else "未知"}/{n["ip_limit"]}，占位超时 {n["sticky"]} 秒')
             print('说明：这是最近活动 IP 的有效占位数，不等于实时 TCP 连接数。')
             print(cmd(['nft','list','set','inet',TABLE_IP,ip_name(n['port'])]));return
-        if action=='pq-set':
-            if not args.confirm_reset:raise Fail('pq-set 会重置已用量及 30 天重置周期；必须加 --confirm-reset')
-            limit=gib_bytes(args.quota_gib)
-            if limit is None:raise Fail('请提供 --quota-gib')
-            do_mutate(n,{'quota':{'original':limit,'saved':0,'reset_at':0}},rebuild_q=True)
-            print('总配额已重新设置（从零开始计量，不启用自动 30 天重置）');return
+        if action=='renew':
+            if not args.confirm:
+                raise Fail("续期可能短暂重启目标节点；必须加 --confirm")
+            return update_expiry(n, num(args.seconds, "增加秒数", 1, 2147483647))
+        if action in ("pq-set", "pq-clear", "pq-remaining"):
+            if not args.confirm_reset:
+                raise Fail("此配额操作会改变本期用量；必须加 --confirm-reset")
+            if n["phase"] != "active" or n["expires"] <= int(time.time()):
+                raise Fail("节点已到期或正在处理")
+            old = n["quota"]
+            if action == "pq-set":
+                limit = gib_bytes(args.quota_gib)
+                schedule = quota_deadline(n["created"], n["expires"], (old or {}).get("reset_at", 0))
+                update = {"original": limit, "saved": 0, "reset_at": schedule}
+            else:
+                if old is None:
+                    raise Fail("此节点没有配额")
+                update = dict(old, saved=0)
+                if action == "pq-remaining":
+                    if not old.get("reset_at") or old["reset_at"] <= int(time.time()):
+                        raise Fail("当前没有尚未到期的自动重置周期")
+                    remaining = 0 if args.quota_gib == "0" else gib_bytes(args.quota_gib)
+                    if remaining > old["original"]:
+                        raise Fail("本期剩余不能超过原总配额")
+                    update["saved"] = old["original"] - remaining
+            do_mutate(n, {"quota": update}, rebuild_q=True)
+            print("已更新本期配额及用量，自动重置按原节点周期执行")
+            return
         if action=='pq-del':
             do_mutate(n,{'quota':None},rebuild_q=True)
             print('已取消流量配额');return
@@ -1584,7 +1641,11 @@ def parser():
         p=sub.add_parser(name);p.add_argument('id')
         if name=='show':p.add_argument('--credentials',action='store_true')
     p=sub.add_parser('ip-set');p.add_argument('id');p.add_argument('ip_limit');p.add_argument('sticky',nargs='?')
-    p=sub.add_parser('pq-set');p.add_argument('id');p.add_argument('quota_gib');p.add_argument('--confirm-reset',action='store_true')
+    for action in ('pq-set', 'pq-clear', 'pq-remaining'):
+        p=sub.add_parser(action);p.add_argument('id')
+        if action != 'pq-clear':p.add_argument('quota_gib')
+        p.add_argument('--confirm-reset',action='store_true')
+    p=sub.add_parser('renew');p.add_argument('id');p.add_argument('seconds');p.add_argument('--confirm',action='store_true')
     return ap
 
 def main():

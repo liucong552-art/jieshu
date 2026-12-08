@@ -37,7 +37,7 @@ if [[ "$ACTION" != deps ]];then
     SRC_DIR="$FETCH_DIR"
     echo "[socks5] 从 jieshu/$S5_SOURCE_REF 下载三个 SOCKS5 模块..."
   fi
-  expected_core="4c6d97e82749973d17274d96dc3f3cf828ca357638fcc6019c487ba3f49a3dcf"
+  expected_core="379a18e58e2200e9cbf4dfbfc1143ec0840b884ceda127a985ad001a61ea8ee2"
   expected_traffic="134bcd2a2ee8947bcad3bad09c6f0d50ea5474249701758c514a2294274deb23"
   expected_audit="3c6e1bb357959e12d04c9adf2ba0a99f51ca349c4b812f8b6981259843acf7c8"
   actual_audit="$(sha256sum "$SRC_DIR/socks5-audit.py" | awk '{print $1}')"
