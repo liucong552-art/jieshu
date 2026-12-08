@@ -393,7 +393,7 @@ HOURS=1; IP_LIMIT=1 IP_STICKY_SECONDS=60 PORT=41004 D=$((HOURS*3600)) socks5 add
 <details>
 <summary>设置 / 取消配额、设置 / 取消来源 IP 数量限制</summary>
 
-各命令独立，按需执行；修改临时节点后用 `vless_audit.sh` 核对，手工 / 主节点端口配额用 `pq_audit.sh`。`pq_add.sh 40000 50` 是重新设置 50 GiB，会清零用量与自动重置周期，不是追加 50 GiB；保周期请用下面的专用命令。`pq_del.sh` 取消配额，`ip_del.sh` 取消来源 IP 数量限制，均不删除节点。
+各命令独立，按需执行；修改临时节点后用 `vless_audit.sh` 核对，手工 / 主节点端口配额用 `pq_audit.sh`。`pq_add.sh 40000 50` 是重新设置 50 GiB，会清零本期用量；已有有效重置周期保留。临时节点累计有效期超过 30 天时，按最初创建时间启用 30 天周期。`pq_del.sh` 取消配额，`ip_del.sh` 取消来源 IP 数量限制，均不删除节点。
 
 ```bash
 pq_add.sh 40000 50

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import runpy
 import subprocess
+import time
 
 
 def choose(title, rows, *, port_entry=False):
@@ -275,21 +276,110 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
             app.script("jieshu-admin.sh", operation, env=env)
 
 
+def auto_limit_options(api):
+    parameters = (
+        ("up", "基础上传 Mbps", "40"), ("down", "基础下载 Mbps", "40"),
+        ("trigger", "触发阈值百分比", "100"), ("after", "连续触发时长（如 45s）", "45s"),
+        ("auto-up", "降档上传 Mbps", "18"), ("auto-down", "降档下载 Mbps", "18"),
+        ("hold", "保护时长（如 120s）", "120s"), ("cooldown", "冷却时长（如 0s）", "0s"),
+    )
+    profile = choose("自动限速参数", [("使用默认值", "default"), ("自定义", "custom")])
+    if not profile:
+        return None
+    options = {}
+    for flag, label, default in parameters:
+        options[flag] = field(label, default) if profile == "custom" else default
+    return options
+
+
+def auto_limit_args(options):
+    return [part for flag, value in options.items() for part in (f"--{flag}", value)]
+
+
+def limit_history(api, port=None):
+    scope = choose("查询时段", [("最近 24 小时", "recent"), ("全部留存日志", "all")])
+    if not scope:
+        return
+    args = ["journalctl", "--no-pager", "-u", "portbw-tbf.service", "-o", "short-iso"]
+    if scope == "recent":
+        args.append("--since=24 hours ago")
+    if port:
+        args.append(f"--grep=^{port} (up|down):")
+    api.run(*args, env={"TZ": "Asia/Shanghai"}, check=False)
+
+
+def live_limit(api, port):
+    print("实时刷新当前速率、采样和计时，按 Ctrl+C 返回。")
+    try:
+        while True:
+            print(time.strftime("%H:%M:%S"))
+            api.run("portbw", "auto", "status", port)
+            time.sleep(2)
+    except KeyboardInterrupt:
+        print()
+
+
+def batch_limit(app, api):
+    action = choose("批量端口限速", [("为 WG-NAT 临时节点设置自动限速", "wg"),
+                                    ("解除本机全部 portbw 限速", "clear")])
+    if action == "clear":
+        if api.confirm("解除本机所有 portbw 限速（包括独立策略）？"):
+            app.script("portbw-install.sh", "clear")
+        return
+    if action != "wg":
+        return
+    targets = [n for label, n in node_rows(api, "vless") if label.startswith("WG-NAT · ")]
+    protected = {22, 443}
+    connection = os.environ.get("SSH_CONNECTION", "").split()
+    if len(connection) == 4 and connection[-1].isdigit():
+        protected.add(int(connection[-1]))
+    ports = [int(n["port"]) for n in targets]
+    if protected.intersection(ports) or len(set(ports)) != len(ports):
+        raise api.Failure("此批次含受保护端口或重复端口，未应用。")
+    if not targets:
+        print("没有可选的 WG-NAT 临时节点。")
+        return
+    options = auto_limit_options(api)
+    if options is None or not api.confirm("为以下端口设置自动限速并重设其限速状态？"
+                                          + "、".join(map(str, sorted(ports)))):
+        return
+    applied = 0
+    for n in targets:
+        try:
+            owned_command(api, n["port"], "portbw", "auto", "set", n["port"], *auto_limit_args(options),
+                          owner=n["instance"])
+            applied += 1
+        except (api.Failure, OSError, subprocess.SubprocessError) as error:
+            print(f"端口 {n['port']} 未更新：{error}")
+    print(f"已更新 {applied} 个端口，未更新 {len(ports) - applied} 个。")
+
+
 def limiter(app, api, selected_port=None, *, owned=True, owner=None):
-    action = choose("portbw", [("查看现有限速", "report"), ("查看最近日志", "logs"),
-                               ("设置静态限速", "set"), ("修改上传限速", "up"), ("修改下载限速", "down"),
-                               ("启用自动限速", "auto"), ("查看自动限速状态", "auto-status"), ("关闭自动限速", "off"), ("取消此端口限速", "del")])
+    actions = [("查看现有限速", "report"), ("查看限速历史", "logs"),
+               ("查看自动限速状态", "auto-status"), ("实时查看采样和保护倒计时", "live"),
+               ("设置静态限速", "set"), ("修改上传限速", "up"), ("修改下载限速", "down"),
+               ("启用自动限速", "auto"), ("关闭自动限速", "off"), ("取消此端口限速", "del")]
+    if not selected_port:
+        actions.append(("批量限速", "batch"))
+    action = choose("端口限速", actions)
     if not action:
         return
     if action == "report":
         runpy.run_path(str(app.source / "jieshu-views.py"))["limit_view"](api, selected_port)
         return
     if action == "logs":
-        api.run("journalctl", "--no-pager", "-u", "portbw-tbf.service", "-n", "80")
+        port = selected_port or integer(api, "输入本机端口（留空查询全部）", 1, 65535, optional=True)
+        limit_history(api, port)
+        return
+    if action == "batch":
+        batch_limit(app, api)
         return
     p = selected_port or integer(api, "限制的本机端口", 1, 65535)
     if action == "auto-status":
         api.run("portbw", "auto", "status", p)
+        return
+    if action == "live":
+        live_limit(api, p)
         return
     if action in ("set", "auto", "up", "down"):
         if action == "set":
@@ -297,8 +387,10 @@ def limiter(app, api, selected_port=None, *, owned=True, owner=None):
         elif action in ("up", "down"):
             args = ["portbw", action, p, decimal(api, "上传 Mbps" if action == "up" else "下载 Mbps")]
         else:
-            args = ["portbw", "auto", "set", p, "--up", "40", "--down", "40", "--trigger", "100",
-                    "--after", "45s", "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s"]
+            options = auto_limit_options(api)
+            if options is None:
+                return
+            args = ["portbw", "auto", "set", p, *auto_limit_args(options)]
         if selected_port and owned:
             owned_command(api, p, *args, owner=owner)
         else:
@@ -346,7 +438,7 @@ def node_action(app, api, node):
     actions = [("查看详情", "show"), ("查看连接链接", "link"),
                ("设置总配额并清零", "quota"), ("取消配额", "quota-del"),
                ("查询 IP 限制或占位", "ips"), ("设置 IP 限制", "ip-set"),
-               ("取消 IP 限制", "ip-del"), ("实时 TCP 连接", "connections"),
+               ("取消 IP 限制", "ip-del"), ("实时 TCP 连接", "connections"), ("查看节点运行日志", "logs"),
                ("防火墙限制", "firewall")]
     if api.installed("socks5-traffic" if socks else "vless-traffic"):
         actions.append(("每日流量", "traffic"))
@@ -367,6 +459,10 @@ def node_action(app, api, node):
         return False
     if action == "connections":
         execute("ss", "-Htn", "state", "established", f"( sport = :{p} )")
+    elif action == "logs":
+        unit = f"socks5-@{name}.service" if socks else "xray.service" if node["main"] else f"{name}.service"
+        count = integer(api, "最近日志行数", 1, 1000, default="80")
+        execute("journalctl", "--no-pager", "-u", unit, "-n", count, "-o", "short-iso", env={"TZ": "Asia/Shanghai"})
     elif action == "show":
         execute("socks5", "show", name) if socks else execute(
             "vless_audit.sh", *(("--tag", name) if not node["main"] else ()))
@@ -415,16 +511,24 @@ def node_action(app, api, node):
                 env = {"PORT": p, "LEFT_GIB" if action == "quota-remaining" else "GIB": value}
                 app.script("jieshu-admin.sh", "quota-reset" if action == "quota-clear" else action, env={**env, **scope})
     elif action == "audit":
-        days = integer(api, "查询天数", 1, 90, default="7")
+        days = integer(api, "查询天数" if socks else "查询天数（0 查创建以来留存日志）",
+                       1 if socks else 0, 90, default="7")
         if socks:
             report = choose("访问审计", [("访问概览", "access"), ("完整域名排行", "access-domains"),
                                        ("错误码与明细", "access-errors")])
             if report:
-                execute("socks5", report, p, days)
+                flags = []
+                if report == "access-errors":
+                    count = integer(api, "错误明细条数（0 显示全部）", 0, 10000, default="50")
+                    flags = ["--all"] if count == "0" else ["--limit", count]
+                execute("socks5", report, p, days, *flags)
         else:
             execute("vless-abuse", env={"PORT": p, "DAYS": days})
     elif action == "traffic":
-        execute("socks5-traffic" if socks else "vless_traffic", "main" if node["main"] else p)
+        mode = choose("每日流量查询", [("查看逐日明细", "table"), ("显示完整历史 JSON", "json")])
+        if mode:
+            execute("socks5-traffic" if socks else "vless_traffic", "main" if node["main"] else p,
+                    *(("--json",) if mode == "json" else ()))
     elif action == "delete":
         if api.confirm(f"永久删除节点 {name}（端口 {p}）及其配额和 IP 限制？"):
             if socks:
@@ -444,21 +548,21 @@ def overview(api, app, views):
         return
     sort = "port"
     selected = "all"
+    _, nodes = views["snapshot"](api)
     while True:
-        _, items = views["snapshot"](api)
+        items = nodes.copy()
         if selected == "soon":
             items = [n for n in items if n["ttl"] is not None and 0 < n["ttl"] <= 7*86400]
         elif selected == "quota":
             items = [n for n in items if n["left"] == 0]
         elif selected == "broken":
-            items = [n for n in items if n["status"] != "运行中" or n["wg"] not in ("正常", None)
-                     or n["pending"] or "异常" in n["limit"] or "未加载" in n["firewall"]]
+            items = [n for n in items if views["abnormal"](n)]
         items.sort(key=lambda n: (int(n["port"]),) if sort == "port" else
                    ((n[sort] is None), n[sort] or 0, int(n["port"])))
         views["render"](items)
         if not items:
             print("当前筛选无节点。")
-        value = input("输入端口管理，S 排序，F 筛选，D 原版明细，0 返回: ").strip().lower()
+        value = input("输入端口管理，S 排序，F 筛选，R 刷新，D 原版明细，0 返回: ").strip().lower()
         if value in ("", "0"):
             return
         if value == "s":
@@ -466,14 +570,20 @@ def overview(api, app, views):
         elif value == "f":
             selected = choose("筛选", [("全部", "all"), ("七天内到期", "soon"), ("配额耗尽", "quota"),
                                      ("异常", "broken")]) or selected
+        elif value == "r":
+            _, nodes = views["snapshot"](api)
         elif value == "d":
-            if api.installed("vless"):
-                api.run("vless_audit.sh", check=False)
-            if api.installed("socks5"):
-                api.run("socks5", "list", check=False)
+            for name, args in (("vless", ("vless_audit.sh",)), ("socks5", ("socks5", "audit"))):
+                if api.installed(name):
+                    result = api.run(*args, check=False)
+                    if result.returncode:
+                        print(f"{name} 原版审计发现异常或检查未完成（退出码 {result.returncode}）。")
             input("按回车返回全部节点。")
         else:
-            manage_node(app, api, find_port(api, value))
+            node = find_port(api, value)
+            if node:
+                manage_node(app, api, node)
+                _, nodes = views["snapshot"](api)
 
 
 def node_batches(app, api, views):

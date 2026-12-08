@@ -70,18 +70,27 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(disabled, plain)
         self.assert_aligned(colored, 120)
 
-    def test_reset_table_orders_without_changing_query_scope(self):
-        reset = dict(port="45000", label="WG-NAT", quota=1000, pending=False,
-                     reset=130, interval=2592000, expires=1000)
-        unlimited = dict(reset, port="443", label="VLESS", quota=None, reset=0, interval=0)
-        with patch.dict(VIEWS["reset_view"].__globals__, {"snapshot": lambda api, *, check_wg: (
-                25, [unlimited, reset]) if check_wg is False else self.fail("unexpected WG probe")}):
-            rendered = self.capture(lambda: VIEWS["reset_view"](None, lambda *_: "reset"))
+    def test_reset_table_uses_metadata_only_and_orders_upcoming_entries(self):
+        step = VIEWS["D30"]
+        valid = dict(port="45000", label="WG-NAT", quota=1000, pending=False, deleting=False,
+                     created=100, reset=100+step, interval=step, expires=100+2*step)
+        unlimited = dict(valid, port="443", label="VLESS", quota=None, reset=0, interval=0)
+        broken = dict(valid, port="45001", reset=200+step)
+        api = type("NoKernelQueries", (), {"run": lambda *_: self.fail("unexpected kernel probe")})()
+        with patch.dict(VIEWS["reset_view"].__globals__, {"reset_records": lambda _: [unlimited, valid, broken]}), \
+                patch.object(VIEWS["time"], "time", return_value=200):
+            rendered = self.capture(lambda: VIEWS["reset_view"](api, lambda *_: "reset"))
         self.assert_aligned(rendered, 120)
         self.assertLess(rendered.index("45000"), rendered.index("443"))
-        self.assertIn("下次重置（北京时间）", rendered)
-        self.assertIn("等待重置", rendered)
-        self.assertIn("不限量", rendered)
+        for value in ("下次重置（北京时间）", "等待重置", "不限量", "配置异常"):
+            self.assertIn(value, rendered)
+
+    def test_abnormal_includes_missing_guards_and_unknown_state(self):
+        node = dict(status="运行中", wg=None, pending=False, limit="未限速", firewall="无", guard="正常")
+        self.assertFalse(VIEWS["abnormal"](node))
+        for field, value in (("guard", "防护异常"), ("guard", "无法确认"), ("limit", "无法确认"),
+                             ("firewall", "封禁未加载"), ("firewall", "白名单未加载"), ("wg", "故障")):
+            self.assertTrue(VIEWS["abnormal"](dict(node, **{field: value})))
 
     def test_limit_table_preserves_rates_and_protection_fields(self):
         def test_output(_api, *command):
