@@ -289,8 +289,7 @@ class Deployment:
             if installed(name):
                 result = self.script("portbw-install.sh", "upgrade", check=False)
                 if result.returncode:
-                    print("portbw 更新未通过安全检查，保留现有版本。")
-                    return
+                    raise Failure("portbw 更新未通过，请根据校验结果修复后续办，或取消此次更新。")
                 self.record(name, settings)
                 return
             flags = ["--iface", options["wan"]] if options.get("wan") else []

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-program_hash=951b2a615486f0991c82ef78e5d7e513cd7e13261920669cc4fc1414e050cf01
-compatible_predecessor=7c301add42b7ecc259b99ce3db0455538a4a8671bb7c28f9f900e71fca7d319c
+program_hash=747d6c5435db71e8efdc6d02f6541405ac3198a70f8db8f4e18ce79fb422d7e3
+compatible_predecessors=(7c301add42b7ecc259b99ce3db0455538a4a8671bb7c28f9f900e71fca7d319c
+                         951b2a615486f0991c82ef78e5d7e513cd7e13261920669cc4fc1414e050cf01)
 unit_hash=ef0bddf1146791b3e541bf7a0d78d55dd1c2f4892323c3331895998a61262c31
 payload=/usr/local/lib/portbw-tbf/portbw.py
 entry=/usr/local/sbin/portbw
@@ -82,10 +83,30 @@ check_environment() {
 }
 
 verify() {
-    owns_entry || fail '未找到已安装的 portbw'
-    systemctl is-active --quiet "$service"
-    "$entry" audit
+    owns_entry || { echo '未找到已安装的 portbw' >&2; return 1; }
+    systemctl is-active --quiet "$service" || { echo 'TBF 服务未运行' >&2; return 1; }
+    "$entry" audit || { echo 'TBF 内核校验失败' >&2; return 1; }
+    systemctl is-active --quiet "$service" || { echo 'TBF 服务在校验期间退出' >&2; return 1; }
     echo 'VERIFY PASS'
+}
+
+is_predecessor() {
+    local hash
+    for hash in "${compatible_predecessors[@]}"; do
+        [[ $1 == "$hash" ]] && return 0
+    done
+    return 1
+}
+
+restore_previous() {
+    local backup="$1" staged
+    # Keep the recovery copy until the old service and kernel rules are verified.
+    staged="$(mktemp "${payload}.rollback.XXXXXX")" || return 1
+    if ! install -m 0755 "$backup" "$staged" || ! mv -f -- "$staged" "$payload"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+    systemctl restart "$service" && verify && rm -f -- "$backup"
 }
 
 upgrade() {
@@ -96,19 +117,15 @@ upgrade() {
     local current backup staged
     backup="${payload}.upgrade.previous"
     current="$(sha256sum "$payload" | cut -d ' ' -f 1)"
-    if [[ -f "$backup" ]]; then
-        [[ ! -L "$backup" ]] &&
-            printf '%s  %s\n' "$compatible_predecessor" "$backup" | sha256sum -c --status ||
+    if [[ -e "$backup" || -L "$backup" ]]; then
+        [[ -f "$backup" && ! -L "$backup" ]] &&
+            is_predecessor "$(sha256sum "$backup" | cut -d ' ' -f 1)" ||
             fail '未完成的 TBF 事务备份无法确认，保守保留运行状态'
-        # A previous interrupted update may already have activated either
-        # binary. Roll back the executable only; keep effective tc objects.
-        mv -f -- "$backup" "$payload"
-        systemctl restart "$service"
-        verify
-        current="$compatible_predecessor"
+        restore_previous "$backup" || fail '上次 TBF 更新的回退未通过校验，保留恢复材料'
+        current="$(sha256sum "$payload" | cut -d ' ' -f 1)"
     fi
     if [[ "$current" == "$program_hash" ]]; then verify; return; fi
-    [[ "$current" == "$compatible_predecessor" ]] || fail '当前 TBF 版本未验证可升级，保留现版'
+    is_predecessor "$current" || fail '当前 TBF 版本未验证可升级，保留现版'
     verify || fail '原 TBF 尚有异常，保留现版'
     # The resident process owns the sampling stream. Do not discard an active
     # trigger window. Hold and cooldown already persist with the same boot ID.
@@ -134,8 +151,7 @@ for port in policies:
         rm -f -- "$backup"
         echo 'UPGRADE PASS'
     else
-        mv -f -- "$backup" "$payload"
-        systemctl restart "$service" && verify || fail '旧版已回置，但观察进程恢复待核查'
+        restore_previous "$backup" || fail 'TBF 回退未通过校验，保留恢复材料'
         fail '新版未通过校验，已恢复旧版'
     fi
 }

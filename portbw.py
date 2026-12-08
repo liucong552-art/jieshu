@@ -814,6 +814,11 @@ def execute(args):
                 raise Error("限速策略的归属已改变")
             change_port(config, port, None)
             return 0
+        previous = ports.get(port)
+        owner = os.environ.get("JIESHU_RULE_OWNER")
+        if owner and (not re.fullmatch(r"[0-9a-f]{32}", owner)
+                      or (previous is not None and previous.get("owner") != owner)):
+            raise Error("端口已有独立限速或其他节点的策略，请先处理")
         if args.cmd == 'set':
             new = policy_data({'up': args.up, 'down': args.down})
         elif args.cmd in DIRS:
@@ -833,13 +838,10 @@ def execute(args):
             new = policy_data(base, {'limit': limit, 'trigger_bp': args.trigger, 'after': args.after,
                                      'hold': args.hold, 'cooldown': args.cooldown})
         if new is not None:
-            previous = ports.get(port)
-            owner = os.environ.get("JIESHU_RULE_OWNER") or (previous or {}).get("owner")
+            owner = owner or (previous or {}).get("owner")
             if owner:
                 if not re.fullmatch(r"[0-9a-f]{32}", owner):
                     raise Error("节点归属标识无效")
-                if previous and previous.get("owner") != owner:
-                    raise Error("端口已有独立限速或其他节点的策略，请先处理")
                 new["owner"] = owner
         change_port(config, port, new)
         return 0

@@ -190,7 +190,7 @@ def create_node(app, api):
         if change == "firewall":
             firewall(app, api, fixed, owned=False)
         elif change == "limiter":
-            limiter(api, fixed, owned=False)
+            limiter(app, api, fixed, owned=False)
         elif change is None:
             return
     env = {"D": spec["duration"], "IP_LIMIT": spec["ip_limit"], "IP_STICKY_SECONDS": spec["sticky"]}
@@ -269,7 +269,7 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
         if owned and selected_port and operation == "pause":
             owner = owner or api.run(POLICY, "identity", p, capture=True)
             api.run(POLICY, "pause", p, owner)
-        elif owned and selected_port and operation in ("white-set", "black-add"):
+        elif owned and selected_port:
             owned_command(api, p, "bash", app.source / "jieshu-admin.sh", operation, env=env, owner=owner)
         else:
             app.script("jieshu-admin.sh", operation, env=env)
@@ -304,7 +304,11 @@ def limiter(app, api, selected_port=None, *, owned=True, owner=None):
         else:
             api.run(*args)
     elif api.confirm(f"调整端口 {p} 的限速？"):
-        api.run(*(["portbw", "auto", "off", p] if action == "off" else ["portbw", "del", p]))
+        args = ["portbw", "auto", "off", p] if action == "off" else ["portbw", "del", p]
+        if selected_port and owned:
+            owned_command(api, p, *args, owner=owner)
+        else:
+            api.run(*args)
 
 
 def find_port(api, value, rows=None):
@@ -582,7 +586,7 @@ def menu(app, api):
                 options.append(("批量操作与待清理节点", "batch"))
             if api.installed("wg-vps") or api.installed("nat"):
                 options.append(("WG 出口管理", "wg"))
-            options.extend([("安装或补装组件", "install"), ("安全更新", "update")])
+            options.extend([("安装或补装组件", "install"), ("状态与安装结果", "status"), ("安全更新", "update")])
             if app.pending.exists():
                 options.extend([("续办或重新显示 WG 命令", "resume"), ("取消未完成计划", "cancel")])
             action = choose("jieshu 中文管理（也可直接输入端口）", options, port_entry=True)

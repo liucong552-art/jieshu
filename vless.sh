@@ -4334,6 +4334,7 @@ if [[ -f "$META" ]]; then
 fi
 
 TEMP_META="$(vr_temp_meta_by_port "$PORT")"
+vr_assert_expected_owner "$TEMP_META"
 if [[ -n "$TEMP_META" ]]; then
   OWNER_KIND="temp"
   OWNER_TAG="$(vr_meta_get "$TEMP_META" TAG)"
@@ -4376,6 +4377,7 @@ vr_ensure_runtime_dirs
 vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
 export VR_TEMP_LOCK_HELD=1
 TEMP_META="$(vr_temp_meta_by_port "$PORT")"
+vr_assert_expected_owner "$TEMP_META"
 IP_VERSION=""
 OLD_IP_LIMIT=""
 if [[ -n "$TEMP_META" ]]; then
