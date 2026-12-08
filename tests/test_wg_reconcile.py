@@ -1,0 +1,81 @@
+import importlib.util
+import ipaddress
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+
+if os.name == "posix":
+    source = Path(__file__).resolve().parents[1] / "wg-reconcile.py"
+    spec = importlib.util.spec_from_file_location("wg_reconcile", source)
+    wg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wg)
+
+
+@unittest.skipUnless(os.name == "posix", "WireGuard manager runs on Linux")
+class PeerRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.interface = Mock()
+        self.peer = {"key": "peer-key", "host": "example.net", "port": 51820}
+
+    def test_legacy_peer_endpoints_are_outside_base_interface(self):
+        base, peers = wg.config_sections(
+            "[Interface]\nAddress=10.66.66.2/24\nPostUp = my-firewall %i\n"
+            "[Peer]\nEndpoint = gone.example.net:51820\nAllowedIPs = 10.66.66.3/32\n"
+            "[Peer]\nEndpoint = 192.0.2.22:51820\nAllowedIPs = 10.66.66.4/32\n"
+        )
+        self.assertIn("PostUp = my-firewall %i", base)
+        self.assertNotIn("Endpoint", base)
+        self.assertEqual([p["endpoint"] for p in peers], ["gone.example.net:51820", "192.0.2.22:51820"])
+
+    def test_duplicate_allowed_ips_are_rejected(self):
+        with self.assertRaises(wg.ConfigError):
+            wg.validate_peers({"first": dict(key="a", allowed="10.66.66.3/32"),
+                               "second": dict(key="b", allowed="10.66.66.3/32")}, "exit")
+
+    def test_peer_must_be_an_address_in_exit_pool(self):
+        key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+        for ip in ("10.66.66.2/32", "10.66.66.255/32", "10.77.77.3/32"):
+            with self.subTest(ip=ip), self.assertRaises(wg.ConfigError):
+                wg.peer_from_fields(dict(publickey=key, allowedips=ip), "exit",
+                                    ipaddress.IPv4Interface("10.66.66.2/24"))
+
+    def test_fresh_authenticated_endpoint_wins_over_dns(self):
+        status, cache = {}, {}
+        wg.follow_endpoint(self.interface, self.peer, status, cache, ["192.0.2.31:51820"],
+                           "192.0.2.30:51820", 195, 200)
+        self.interface.wg_set.assert_not_called()
+        self.assertEqual(cache["endpoint"], "192.0.2.30:51820")
+        self.assertEqual(status["state"], "healthy")
+
+    def test_candidate_only_cached_after_authenticated_handshake(self):
+        status, cache = {}, {}
+        wg.follow_endpoint(self.interface, self.peer, status, cache, ["192.0.2.31:51820"], "(none)", 0, 200)
+        self.interface.wg_set.assert_called_once_with("peer", "peer-key", "endpoint", "192.0.2.31:51820")
+        self.assertFalse(cache)
+        wg.follow_endpoint(self.interface, self.peer, status, cache, [],
+                           "192.0.2.31:51820", 201, 202)
+        self.assertEqual(cache["endpoint"], "192.0.2.31:51820")
+
+    def test_dns_cache_does_not_follow_peer_endpoint_reassignment(self):
+        status = {}
+        cache = {"host": "old.example.net", "port": 51820, "time": 190,
+                 "endpoint": "192.0.2.30:51820"}
+        wg.follow_endpoint(self.interface, self.peer, status, cache, [], "(none)", 0, 200)
+        self.interface.wg_set.assert_not_called()
+        self.assertEqual(status["state"], "endpoint_unresolved")
+
+    def test_runtime_doh_has_a_marked_route_and_no_system_dns_fallback(self):
+        old = '{"outbounds":[{"tag":"nat","protocol":"freedom","streamSettings":{"sockopt":{"mark":2333}}}]}'
+        with patch.object(wg, "read_secure", return_value=old), patch.object(wg, "write_json") as save:
+            wg.nat_proxy_config(Path("old"), Path("new"), 2333)
+        config = save.call_args.args[1]
+        self.assertEqual(config["outbounds"][0]["settings"]["domainStrategy"], "ForceIPv4")
+        self.assertEqual(config["outbounds"][1]["streamSettings"]["sockopt"]["mark"], 2333)
+        self.assertEqual(config["routing"]["rules"][0]["inboundTag"], [config["dns"]["tag"]])
+        self.assertEqual(config["routing"]["rules"][0]["outboundTag"], config["outbounds"][1]["tag"])
+
+
+if __name__ == "__main__":
+    unittest.main()
