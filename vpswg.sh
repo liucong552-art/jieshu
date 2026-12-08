@@ -1728,10 +1728,13 @@ echo "==================== VPS WG 公钥 ===================="
 echo "${VPS_PUB}"
 echo "======================================================"
 echo
-echo "下一步：去 NAT 机执行（不需要填写 10.66.66.X/32）："
-echo "bash /root/nat.sh add <name> <VPS域名或IP> '${VPS_PUB}'"
+echo "去 NAT 机原样执行下一行，按提示输入 Peer 名称和 VPS 域名或 IPv4："
+if [[ "$WG_PORT" == 51820 ]]; then
+  printf "read -r -p 'Peer 名称: ' name && read -r -p 'VPS 域名或 IPv4: ' endpoint && bash /root/nat.sh add \"\$name\" \"\$endpoint\" '%s'\n" "$VPS_PUB"
+else
+  printf "read -r -p 'Peer 名称: ' name && read -r -p 'VPS 域名或 IPv4: ' endpoint && jieshu-wg add wg-exit \"\$name\" '%s' --endpoint \"\$endpoint\" --port %s\n" "$VPS_PUB" "$WG_PORT"
+fi
 echo
-echo "例如："
-echo "bash /root/nat.sh add hy2 hy2.liucna.com '${VPS_PUB}'"
-echo
-echo "NAT 成功后会打印一条完整的 wg_nat_set_peer.sh 命令；回到本机原样执行即可。"
+echo "仅当 NAT 已配置固定 UDP 入站并选择 VPS 主动连接时，改用下面这一行："
+printf "read -r -p 'Peer 名称: ' name && bash /root/nat.sh add \"\$name\" - '%s'\n" "$VPS_PUB"
+echo "NAT 添加成功后，回本机原样执行它打印的整行回填命令。"

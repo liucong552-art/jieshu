@@ -658,7 +658,7 @@ def vless_temp_lock():
     ensure_dir(directory)
     fd = os.open(directory / "temp.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 120
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -709,10 +709,10 @@ def finish_initial_address(interface, state):
         raise ConfigError("unexpected VPS environment address during enrollment")
     if interface.device():
         interface.verify_owner(state)
-        run("ip", "-4", "address", "replace", desired, "dev", interface.name)
         current = output("ip", "-4", "-o", "address", "show", "dev", interface.name).split()
         if previous in current:
             run("ip", "-4", "address", "del", previous, "dev", interface.name)
+        run("ip", "-4", "address", "replace", desired, "dev", interface.name)
     write_file(interface.env, re.sub(r"(?m)^WG_ADDR=.*$", f"WG_ADDR={desired}", env, count=1))
     write_file(base_path, new_base)
     write_file(interface.conf, new_base)
