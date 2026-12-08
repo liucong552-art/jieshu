@@ -275,14 +275,14 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
             app.script("jieshu-admin.sh", operation, env=env)
 
 
-def limiter(api, selected_port=None, *, owned=True, owner=None):
+def limiter(app, api, selected_port=None, *, owned=True, owner=None):
     action = choose("portbw", [("查看现有限速", "report"), ("查看最近日志", "logs"),
                                ("设置静态限速", "set"), ("修改上传限速", "up"), ("修改下载限速", "down"),
                                ("启用自动限速", "auto"), ("查看自动限速状态", "auto-status"), ("关闭自动限速", "off"), ("取消此端口限速", "del")])
     if not action:
         return
     if action == "report":
-        api.run("portbw", "report")
+        runpy.run_path(str(app.source / "jieshu-views.py"))["limit_view"](api, selected_port)
         return
     if action == "logs":
         api.run("journalctl", "--no-pager", "-u", "portbw-tbf.service", "-n", "80")
@@ -431,7 +431,7 @@ def node_action(app, api, node):
     elif action == "firewall":
         firewall(app, api, p, owned=not node["main"], owner=owner)
     elif action == "limit":
-        limiter(api, p, owned=not node["main"], owner=owner)
+        limiter(app, api, p, owned=not node["main"], owner=owner)
     return True
 
 
@@ -454,7 +454,7 @@ def overview(api, app, views):
         views["render"](items)
         if not items:
             print("当前筛选无节点。")
-        value = input("输入端口管理，S 排序，F 筛选，0 返回: ").strip().lower()
+        value = input("输入端口管理，S 排序，F 筛选，D 原版明细，0 返回: ").strip().lower()
         if value in ("", "0"):
             return
         if value == "s":
@@ -462,6 +462,12 @@ def overview(api, app, views):
         elif value == "f":
             selected = choose("筛选", [("全部", "all"), ("七天内到期", "soon"), ("配额耗尽", "quota"),
                                      ("异常", "broken")]) or selected
+        elif value == "d":
+            if api.installed("vless"):
+                api.run("vless_audit.sh", check=False)
+            if api.installed("socks5"):
+                api.run("socks5", "list", check=False)
+            input("按回车返回全部节点。")
         else:
             manage_node(app, api, find_port(api, value))
 
@@ -623,7 +629,7 @@ def menu(app, api):
             elif action == "firewall":
                 firewall(app, api)
             elif action == "limit":
-                limiter(api)
+                limiter(app, api)
             elif action == "wg":
                 wg_manage(app, api)
         except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:

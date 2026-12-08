@@ -1,0 +1,101 @@
+import io
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+
+VIEWS = runpy.run_path(str(Path(__file__).resolve().parents[1] / "jieshu-views.py"))
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class ViewTests(unittest.TestCase):
+    def capture(self, call, *, width=120, stream=None, **env):
+        result = stream if stream is not None else io.StringIO()
+        with patch.dict(os.environ, {"COLUMNS": str(width), "TERM": "xterm-256color", **env}), redirect_stdout(result):
+            call()
+        return result.getvalue()
+
+    def assert_aligned(self, text, columns):
+        width = None
+        start = None
+        for line in ANSI.sub("", text).splitlines():
+            if line.startswith("┏"):
+                start = VIEWS["display_width"](line)
+                self.assertLessEqual(start, columns)
+            if line.startswith(("┏", "┃", "┣", "┗")):
+                width = VIEWS["display_width"](line)
+                self.assertEqual(width, start, line)
+        self.assertIsNotNone(width)
+
+    def test_overview_keeps_fields_at_narrow_and_wide_widths(self):
+        main = dict(port="443", label="VLESS", status="运行中", ttl=None, expires=None,
+                    quota=None, used=None, left=None, pending=False, slots=None, iplimit=0,
+                    limit="未限速", firewall="无", wg=None, grace=0)
+        nat = dict(main, port="44887", label="WG-NAT", ttl=86401, expires=1799232345,
+                   quota=4 * 1024**3, used=1024**2, left=4 * 1024**3 - 1024**2,
+                   slots=1, iplimit=2, sticky=120, wg="连接超时，标记路由异常", grace=1799222345,
+                   limit="上传40Mbps 监测 / 下载18Mbps 降速保护", firewall="白名单、已封禁")
+        socks = dict(main, port="41000", public="42000", label="SOCKS5", quota=1024,
+                     used=1024, left=0)
+        for width in (70, 80, 118, 180):
+            with self.subTest(width=width):
+                rendered = self.capture(lambda: VIEWS["render"]([main, nat, socks]), width=width)
+                self.assert_aligned(rendered, width)
+                for value in ("SOCKS5", "WG-NAT", "公网 42000", "北京时间", "4.00 GiB", "1.00 MiB",
+                              "用量%", "1/2", "120s", "用尽", "已封禁", "下载18Mbps",
+                              "标记路由异常", "清理宽限剩余"):
+                    self.assertIn(value, rendered)
+
+    def test_color_is_applied_only_to_terminal_status_without_changing_width(self):
+        draw = lambda: VIEWS["render_table"](("端口", "状态"), [("443", "运行中"), ("50000", "配置异常")], right=(0,))
+        with patch.dict(os.environ, clear=True):
+            colored = self.capture(draw, stream=Terminal())
+            plain = self.capture(draw)
+            disabled = self.capture(draw, stream=Terminal(), NO_COLOR="1")
+        self.assertIn("\x1b[32m运行中\x1b[0m", colored)
+        self.assertIn("\x1b[31m配置异常\x1b[0m", colored)
+        self.assertEqual(ANSI.sub("", colored), plain)
+        self.assertEqual(disabled, plain)
+        self.assert_aligned(colored, 120)
+
+    def test_reset_table_orders_without_changing_query_scope(self):
+        reset = dict(port="45000", label="WG-NAT", quota=1000, pending=False,
+                     reset=130, interval=2592000, expires=1000)
+        unlimited = dict(reset, port="443", label="VLESS", quota=None, reset=0, interval=0)
+        with patch.dict(VIEWS["reset_view"].__globals__, {"snapshot": lambda api, *, check_wg: (
+                25, [unlimited, reset]) if check_wg is False else self.fail("unexpected WG probe")}):
+            rendered = self.capture(lambda: VIEWS["reset_view"](None, lambda *_: "reset"))
+        self.assert_aligned(rendered, 120)
+        self.assertLess(rendered.index("45000"), rendered.index("443"))
+        self.assertIn("下次重置（北京时间）", rendered)
+        self.assertIn("等待重置", rendered)
+        self.assertIn("不限量", rendered)
+
+    def test_limit_table_preserves_rates_and_protection_fields(self):
+        def test_output(_api, *command):
+            if command[0] == "ss":
+                return "tcp LISTEN 0 4096 *:43018 *:*"
+            auto = dict(limit=dict(up=18_000_000, down=15_000_000), trigger_bp=10000,
+                        after=45, hold=120, cooldown=30)
+            return json.dumps([dict(port=43018, policy=dict(base=dict(up=40_000_000, down=40_000_000), auto=auto),
+                                    directions=dict(up=dict(target=18_000_000, phase="hold", healthy=True),
+                                                    down=dict(target=40_000_000, phase="monitor", healthy=False)))])
+        with patch.dict(VIEWS["limit_view"].__globals__, {"output": test_output}):
+            rendered = self.capture(lambda: VIEWS["limit_view"](None), width=80)
+        self.assert_aligned(rendered, 80)
+        for field in ("18/40", "40/40", "18/15", "100%", "45s", "120s", "30s", "降速保护/监测", "异常"):
+            self.assertIn(field, rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()

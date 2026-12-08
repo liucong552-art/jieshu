@@ -1,10 +1,14 @@
 """Read-only combined node views and diagnostics."""
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import re
 import runpy
+import shutil
+import sys
 import time
+import unicodedata
 
 BJ = dt.timezone(dt.timedelta(hours=8))
 VLESS = Path("/var/lib/vless-reality")
@@ -12,6 +16,11 @@ SOCKS = Path("/var/lib/socks5-manager")
 VLESS_QUERY = Path("/usr/local/lib/vless-reality/quota-query.py")
 SOCKS_CORE = Path("/usr/local/lib/socks5-manager/socks5.py")
 PHASES = {"monitor": "监测", "hold": "降速保护", "cooldown": "冷却", "static": "静态"}
+STATUS_COLORS = {
+    "运行中": 32, "正常": 32, "配置异常": 31, "服务或监听异常": 31, "异常": 31,
+    "已到期": 31, "已封禁": 31, "待恢复": 33, "用尽": 31, "清理中": 33,
+    "无法确认": 33, "白名单未加载": 33, "到点待执行": 33, "等待重置": 32,
+}
 
 
 def timestamp(value):
@@ -31,7 +40,11 @@ def countdown(value):
 def amount(value):
     if value is None:
         return "未知"
-    return "0 B" if value == 0 else f"{value/1024**3:.3f} GiB" if value >= 1024**2 else f"{value:,} B"
+    for exponent, unit in reversed(list(enumerate(("KiB", "MiB", "GiB", "TiB", "PiB", "EiB"), start=1))):
+        scale = 1024 ** exponent
+        if value >= scale:
+            return f"{value/scale:.2f} {unit}"
+    return f"{value:,} B"
 
 
 def output(api, *command):
@@ -137,6 +150,7 @@ def snapshot(api, *, check_wg=True):
             nodes.append(dict(kind="vless", label="WG-NAT" if wg else "VLESS", port=p, id=file.stem,
                               main=file == path, unit="xray.service" if file == path else f"{file.stem}.service",
                               expires=expire, quota=total, used=used, left=limit, slots=slots, iplimit=iplimit,
+                              sticky=meta.get("IP_STICKY_SECONDS"),
                               interval=int(q.get("RESET_INTERVAL_SECONDS", "0")),
                               reset=int(q.get("NEXT_RESET_EPOCH", "0")),
                               pending=missing_quota or q.get("REBUILD_PENDING") == "1",
@@ -160,6 +174,7 @@ def snapshot(api, *, check_wg=True):
                               public=str(n["public_port"]), unit=socks["service"](n), expires=n["expires"],
                               quota=q["original"] if q else None, used=used, left=left,
                               slots=socks["occupied_ip_slots"](n, snaps["s5m_ip"]), iplimit=n["ip_limit"],
+                              sticky=n["sticky"],
                               interval=socks["D30"] if next_reset else 0, reset=next_reset,
                               pending=n["pending"], deleting=n["phase"] == "deleting", wg=None, grace=0))
     for n in nodes:
@@ -186,15 +201,83 @@ def snapshot(api, *, check_wg=True):
     return now, nodes
 
 
+def display_width(value):
+    return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+               for ch in value)
+
+
+def render_table(headers, rows, *, right=()):
+    if not rows:
+        return
+    cells = [[value.split("\n") for value in row] for row in (headers, *rows)]
+    widths = [max(display_width(line) for cell in column for line in cell) for column in zip(*cells)]
+    # Start each section with the port so narrow terminals keep the same row identity.
+    terminal = shutil.get_terminal_size(fallback=(120, 24)).columns
+    sections = [[0]]
+    used = widths[0] + 2
+    for i in range(1, len(headers)):
+        if len(sections[-1]) > 1 and used + widths[i] + 1 > terminal:
+            sections.append([0])
+            used = widths[0] + 2
+        sections[-1].append(i)
+        used += widths[i] + 1
+
+    colored = sys.stdout.isatty() and os.environ.get("TERM") not in (None, "", "dumb") and "NO_COLOR" not in os.environ
+
+    def pad(value, i, *, header=False):
+        spaces = " " * (widths[i] - display_width(value))
+        color = STATUS_COLORS.get(value) if colored and not header else None
+        body = f"\x1b[{color}m{value}\x1b[0m" if color else value
+        return spaces + body if i in right and not header else body + spaces
+
+    for section in sections:
+        if section is not sections[0]:
+            print()
+        bars = ["━" * widths[i] for i in section]
+        divide = "┣" + "╋".join(bars) + "┫"
+        print("┏" + "┳".join(bars) + "┓")
+        for row_number, row in enumerate(cells):
+            if row_number:
+                print(divide)
+            for line in range(max(len(row[i]) for i in section)):
+                print("┃" + "│".join(pad(row[i][line] if line < len(row[i]) else "", i, header=row_number == 0)
+                                     for i in section) + "┃")
+        print("┗" + "┻".join(bars) + "┛")
+
+
 def render(nodes):
+    rows = []
+    wg_notes = []
+    now = int(time.time())
     for n in nodes:
-        p = n["port"] + (f"（公网 {n['public']}）" if n.get("public", n["port"]) != n["port"] else "")
-        quota = "不限量" if n["quota"] is None else " / ".join(amount(n[k]) for k in ("quota","used","left"))
+        port = n["port"]
+        public = n.get("public", port)
+        label = port if public == port else f"{port}\n公网 {public}"
+        unlimited = n["quota"] is None
+        total, used, left = (("不限量", "—", "—") if unlimited else
+                             tuple(amount(n[k]) for k in ("quota", "used", "left")))
+        quota_state = ("不限量" if unlimited else "配置异常" if n["quota"] <= 0 else
+                       "待恢复" if n["pending"] else "无法确认" if n["left"] is None else
+                       "用尽" if n["left"] == 0 else "正常")
+        percent = "—" if unlimited else "未知" if n["used"] is None or not n["quota"] else f"{n['used'] / n['quota']:.1%}"
         slots = "未启用" if not n["iplimit"] else f"{n['slots'] if n['slots'] is not None else '?'}/{n['iplimit']}"
-        print(f"{p}  {n['label']}  {n['status']}  剩余 {countdown(n['ttl'])}  到期 {timestamp(n['expires'])}")
-        print(f"    配额总/已用/剩余 {quota} · IP占位 {slots} · {n['limit']} · 防火墙 {n['firewall']}")
-        if n["wg"] is not None:
-            print(f"    WG {n['wg']}" + (f" · 清理宽限剩余 {countdown(n['grace'] + 259200 - int(time.time()))}" if n["grace"] else ""))
+        sticky = f"{n['sticky']}s" if n["iplimit"] and n.get("sticky") else "—"
+        wg = n["wg"] or "—"
+        if wg not in ("—", "正常", "配置异常", "无法确认", "故障"):
+            wg_notes.append(f"{port} WG：" + " ".join(wg.split()))
+            wg = "异常"
+        elif wg == "故障":
+            wg = "异常"
+        if n["grace"]:
+            wg_notes.append(f"{port} WG 清理宽限剩余 {countdown(n['grace'] + 259200 - now)}")
+        rows.append((label, n["label"], n["status"], countdown(n["ttl"]), timestamp(n["expires"]).replace(" ", "\n"),
+                     quota_state, total, used, left, percent, slots, sticky,
+                     n["limit"].replace(" / ", "\n"), n["firewall"].replace("、", "\n"), wg))
+    render_table(("端口", "类型", "状态", "有效期", "到期时间\n北京时间", "配额", "总配额",
+                  "已用", "剩余", "用量%", "IP占位", "占位时长", "限速", "防火墙", "WG"),
+                 rows, right=(0, 6, 7, 8, 9, 10, 11))
+    for note in wg_notes:
+        print(note)
 
 
 def reset_view(api, choose):
@@ -202,13 +285,56 @@ def reset_view(api, choose):
     sort = choose("重置时间排序", [("按端口", "port"), ("按最近重置时间", "reset")])
     if not sort:
         return
+    rows = []
     for n in sorted(nodes, key=lambda n: (n["reset"] or 10**15, int(n["port"])) if sort == "reset" else int(n["port"])):
         reset = n["reset"]
         status = ("不限量" if n["quota"] is None else "配置异常" if n["pending"] or bool(reset) != bool(n["interval"])
                   else "未启用" if not reset else "到期前无下次重置" if n["expires"] and reset >= n["expires"]
                   else "到点待执行" if reset <= now else "等待重置")
-        print(n["port"], n["label"], "30天" if reset and n["interval"] else "—",
-              timestamp(reset), countdown(reset-now) if reset else "—", status)
+        rows.append((n["port"], n["label"], "30天" if reset and n["interval"] else "—",
+                     timestamp(reset), countdown(reset-now) if reset else "—", status))
+    render_table(("端口", "类型", "重置周期", "下次重置（北京时间）", "距下次重置", "重置状态"), rows, right=(0,))
+    if not rows:
+        print("当前没有节点。")
+
+
+def limit_view(api, port=None):
+    raw = output(api, "portbw", "report", "--json")
+    try:
+        items = json.loads(raw) if raw else []
+        if raw is None or not isinstance(items, list):
+            raise ValueError
+        listeners = output(api, "ss", "-Hltnu")
+        listened = {line.split()[4].rsplit(":", 1)[-1] for line in (listeners or "").splitlines()
+                    if len(line.split()) > 4}
+        rows = []
+        for entry in items:
+            p = str(entry["port"])
+            if port is not None and p != str(port):
+                continue
+            policy, directions = entry["policy"], entry["directions"]
+            auto = policy.get("auto")
+            up, down = (directions[d] for d in ("up", "down"))
+            current = f"{up['target']/1e6:g}/{down['target']/1e6:g}"
+            base = policy["base"]
+            normal = f"{base['up']/1e6:g}/{base['down']/1e6:g}"
+            reduced = f"{auto['limit']['up']/1e6:g}/{auto['limit']['down']/1e6:g}" if auto else "—"
+            phase = "/".join(PHASES.get(d["phase"], d["phase"]) for d in (up, down))
+            tuning = (f"{auto['trigger_bp']/100:g}%", f"{auto['after']}s", f"{auto['hold']}s",
+                      f"{auto['cooldown']}s") if auto else ("—",) * 4
+            listening = "无法确认" if listeners is None else "是" if p in listened else "否"
+            healthy = "正常" if all(d["healthy"] for d in (up, down)) else "异常"
+            rows.append((p, "自动" if auto else "静态", current, normal, reduced, phase,
+                         *tuning, listening, healthy))
+    except (KeyError, TypeError, ValueError):
+        api.run("portbw", "report")
+        return
+    if not rows:
+        print("未找到此端口的限速策略。" if port is not None else "暂无限速策略。")
+        return
+    print("单位 Mbps（上传/下载）")
+    render_table(("端口", "模式", "当前", "基础", "降速", "阶段", "阈值", "持续", "保护", "冷却", "监听", "内核"),
+                 rows, right=(0, 2, 3, 4, 6, 7, 8, 9))
 
 
 def diagnose(app, api):
