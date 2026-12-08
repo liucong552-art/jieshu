@@ -1148,10 +1148,15 @@ WG-NAT 让 VLESS VPS 上的指定临时节点通过另一台机器的公网 IPv4
 
 ### 1. 初始化 NAT 出口机
 
-在 **NAT 出口机** 执行（下载脚本并初始化 WG，可能影响现有连接）：
+在新 **NAT 出口机** 执行。已有 WG 接口按[在线迁移步骤](docs/wg-nat-recovery.md)操作。
 
 ```bash
-curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/nat.sh' -o /root/nat.sh && chmod 700 /root/nat.sh && bash /root/nat.sh init
+WG_RELEASE='https://raw.githubusercontent.com/liucong552-art/jieshu/main'
+curl -fsSL "${WG_RELEASE}/wg-reconcile.py" -o /root/wg-reconcile.py &&
+  python3 /root/wg-reconcile.py install &&
+  curl -fsSL "${WG_RELEASE}/nat.sh" -o /root/nat.sh &&
+  chmod 700 /root/nat.sh &&
+  bash /root/nat.sh init
 ```
 
 无法识别公网网卡时：
@@ -1162,10 +1167,15 @@ WAN_IF=eth0 bash /root/nat.sh init
 
 ### 2. 配置 VLESS VPS
 
-在 **VLESS VPS** 执行（下载脚本并修改 WG 配置及路由）：
+在新 **VLESS VPS** 执行。Python 3 需先可用。
 
 ```bash
-curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/vpswg.sh' -o /root/vpswg.sh && chmod 700 /root/vpswg.sh && bash /root/vpswg.sh
+WG_RELEASE='https://raw.githubusercontent.com/liucong552-art/jieshu/main'
+curl -fsSL "${WG_RELEASE}/wg-reconcile.py" -o /root/wg-reconcile.py &&
+  python3 /root/wg-reconcile.py install &&
+  curl -fsSL "${WG_RELEASE}/vpswg.sh" -o /root/vpswg.sh &&
+  chmod 700 /root/vpswg.sh &&
+  bash /root/vpswg.sh
 ```
 
 脚本会输出 VPS WireGuard 公钥。以后忘记时，在 **VLESS VPS** 查询：
@@ -1497,7 +1507,7 @@ tar -C /etc -czf "/root/wg-backups/wireguard-${BACKUP_TS}.tar.gz" wireguard
 iptables-save > "/root/wg-backups/iptables-${BACKUP_TS}.rules"
 ```
 
-**只有明确需要重新初始化或迁移 NAT 端 WG 配置时**，才在维护窗口执行以下命令；它会下载管理脚本并重新初始化 WG，可能造成共用出口所有 Peer 短暂中断：
+共享出口常规升级按[在线迁移步骤](docs/wg-nat-recovery.md)操作。以下为旧模式重初始化命令，可能造成共用出口所有 Peer 短暂中断。
 ```bash
 curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/nat.sh' -o /root/nat.sh && chmod 700 /root/nat.sh && bash /root/nat.sh init
 ```
