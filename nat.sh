@@ -1157,6 +1157,9 @@ EOF_SYSCTL
   echo "Peer 目录: ${PEER_DIR}"
   show_nat_pub
   echo
+  if [[ "${JIESHU_MENU_WG:-0}" == 1 ]]; then
+    return 0
+  fi
   echo "下一步：为每台 VPS 执行 add（WG 地址自动分配），例如："
   echo "bash $0 add vps-1 1.2.3.4 'VPS_WG_PUBLIC_KEY'"
   echo "bash $0 add vps-2 hk.example.com 'VPS_WG_PUBLIC_KEY'"

@@ -138,11 +138,24 @@ def unit_active(unit):
     return run("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0
 
 
-def support_portbw():
+def ensure_iproute2():
     missing = [command for command in ("ip", "tc") if not shutil.which(command, path=ENV["PATH"])]
     if missing:
         run("apt-get", "update", "-o", "Acquire::Retries=3")
         run("apt-get", "install", "-y", "iproute2", env={"DEBIAN_FRONTEND": "noninteractive"})
+
+
+def check_wg_network(interface, default_address):
+    ensure_iproute2()
+    address = fields(WGS / f"{interface}.env").get("WG_ADDR", default_address)
+    wanted = ipaddress.IPv4Interface(address).network
+    for device in json.loads(run("ip", "-j", "-4", "address", "show", capture=True)):
+        if device["ifname"] == interface:
+            continue
+        for local in device.get("addr_info", []):
+            connected = ipaddress.IPv4Interface(f"{local['local']}/{local['prefixlen']}").network
+            if wanted.overlaps(connected):
+                raise Failure(f"{interface} 网段 {wanted} 与其他接口 {device['ifname']} 的 {connected} 重叠。")
 
 
 @contextmanager
@@ -222,7 +235,7 @@ class Deployment:
         if installed(name) and old.get("fingerprint") == self.fingerprint(name):
             print(f"已是目标版本，跳过 {label}")
             return
-        if installed(name) and not old and not options.get("retry_component") == name:
+        if installed(name) and not old and options.get("retry_component") != name:
             print(f"保留已有 {label}，此安装由独立入口管理。")
             return
         if installed(name) and name == "portbw":
@@ -236,7 +249,7 @@ class Deployment:
         if name == "vless":
             common = read(self.versions).get("_vless-tools", {})
             if common.get("fingerprint") != self.fingerprint("vless") or not (BIN / "vless_mktemp.sh").exists():
-                self.script("vless.sh")
+                self.script("vless.sh", env={"JIESHU_MENU_INSTALL": "1"})
                 versions = read(self.versions)
                 versions["_vless-tools"] = {"fingerprint": self.fingerprint("vless")}
                 save(self.versions, versions)
@@ -246,20 +259,25 @@ class Deployment:
                 raise Failure("VLESS 主服务未运行，请检查 xray.service 后续办。")
             print("主节点链接见 /root/vless_reality_vision_url.txt，可通过菜单查看。")
         elif name == "wg-vps":
+            if not (WGS / "wg-nat.conf").is_file():
+                check_wg_network("wg-nat", "10.66.66.1/24")
             if options.get("wg_port"):
                 settings["WG_PORT"] = str(options["wg_port"])
             self.script("vpswg.sh", env={**settings, "JIESHU_WG_REF": self.ref, "JIESHU_MENU_WG": "1"})
         elif name == "nat":
+            if not (WGS / "wg-exit.jieshu/state.json").is_file():
+                check_wg_network("wg-exit", "10.66.66.2/24")
             if options.get("wan"):
                 settings["WAN_IF"] = options["wan"]
             if options.get("listen"):
                 settings["WG_LISTEN_PORT"] = str(options["listen"])
-            self.script("nat.sh", "init", env={**settings, "JIESHU_WG_REF": self.ref})
+            self.script("nat.sh", "init", env={**settings, "JIESHU_WG_REF": self.ref, "JIESHU_MENU_WG": "1"})
         elif name == "wg-tools":
             self.script("natjichang.sh")
         elif name == "socks5":
             flags = ["--wan-if", options["wan"]] if options.get("wan") else []
-            self.script("socks5-install.sh", "update" if update else "install", *flags, env={"AUTO_DEPS": "1"})
+            self.script("socks5-install.sh", "update" if update else "install", *flags,
+                        env={"AUTO_DEPS": "1", "JIESHU_MANAGED_SOCKS5": "1"})
         elif name == "vless-traffic":
             run("python3", "-I", self.source / "traffic.py", "--install")
         elif name == "socks5-traffic":
@@ -270,13 +288,18 @@ class Deployment:
             compile(data, "vless-abuse.py", "exec")
             atomic(BIN / "vless-abuse", data, 0o755)
         elif name == "portbw":
-            support_portbw()
+            ensure_iproute2()
             flags = ["--iface", options["wan"]] if options.get("wan") else []
             self.script("portbw-install.sh", "check", *flags)
             self.script("portbw-install.sh", "install", *flags)
             self.script("portbw-install.sh", "verify")
         if not marker.exists():
             raise Failure(f"{label} 安装后缺少预期文件。")
+        verify_unit = {"nat": "wg-quick@wg-exit.service", "wg-vps": "wg-nat-guard@wg-nat.timer",
+                       "socks5": "socks5-watch.timer", "vless-traffic": "vless-traffic.timer",
+                       "socks5-traffic": "socks5-traffic.timer"}.get(name)
+        if verify_unit and not unit_active(verify_unit):
+            raise Failure(f"{label} 安装后 {verify_unit} 未运行。")
         self.record(name, settings)
 
     def start(self, requested, domain="", options=None, update=False):
@@ -290,8 +313,13 @@ class Deployment:
                 if not domain:
                     domain = fields(Path("/etc/default/vless-reality")).get("PUBLIC_DOMAIN", "").strip("'\"")
                 domain = host(domain or input("VLESS 公网域名（请先手工设置 A 记录）: ").strip(), domain=True)
+            options = options or {}
+            if options.get("endpoint"):
+                host(options["endpoint"])
+            if options.get("nat_endpoint"):
+                validate_endpoint(options["nat_endpoint"])
             existing_gateway = read(WGS / "wg-nat.jieshu/state.json").get("peers", {}).get("gateway")
-            plan = {**(options or {}), "ref": self.ref, "id": secrets.token_hex(12),
+            plan = {**options, "ref": self.ref, "id": secrets.token_hex(12),
                     "steps": steps, "domain": domain, "update": update, "plan_file": True,
                     "wait_wg": "wg-vps" in steps and not existing_gateway and not update}
             save(self.pending, plan)
@@ -319,6 +347,9 @@ class Deployment:
         if plan["ref"] != self.ref:
             raise Failure("请选择菜单中的续办，使用计划原提交。")
         with deployment_lock():
+            if not self.pending.exists():
+                print("当前没有待续办计划。")
+                return
             self.continue_plan(read(self.pending))
 
     def print_nat_line(self, plan):
@@ -343,11 +374,7 @@ class Deployment:
         if args.nat_endpoint:
             validate_endpoint(args.nat_endpoint)
         with deployment_lock():
-            # If NAT already exists, enroll online without reinstalling or restarting it.
-            if not (WGS / "wg-exit.jieshu/state.json").is_file():
-                if installed("nat"):
-                    raise Failure("发现未由 jieshu-wg 管理的出口，请使用现有独立流程接管。")
-                self.component("nat", {"listen": args.nat_listen})
+            self.prepare_exit(args.nat_listen)
             name = ("vps-" + hashlib.sha256(pub.encode()).hexdigest()[:16]
                     if endpoint == "-" else endpoint[:80])
             receipt = json.loads(run("python3", "-I", self.source / "wg-reconcile.py", "add", "wg-exit", name,
@@ -357,6 +384,23 @@ class Deployment:
             print("【第 2 次复制】请在原 VPS 上以 root 完整执行下行。")
             print(bootstrap_line(self.ref, "finish", args.plan_id, pub,
                                  receipt["key"], receipt["address"], receipt["endpoint"]), flush=True)
+
+    def prepare_exit(self, listen):
+        # Keep the initial install intent separate from a local component selection.
+        # Once managed, NAT enrollment adds a peer online without an interface restart.
+        intent_path = STATE / "nat-init.json"
+        intent = read(intent_path)
+        if not intent and (WGS / "wg-exit.jieshu/state.json").is_file():
+            return
+        if intent:
+            if intent["ref"] != self.ref or intent["listen"] != listen:
+                raise Failure("NAT 首次初始化尚未完成，请原样重试最初的第 1 条命令。")
+        elif installed("nat"):
+            raise Failure("发现未由 jieshu-wg 管理的出口，请使用现有独立流程接管。")
+        else:
+            save(intent_path, {"ref": self.ref, "listen": listen})
+        self.component("nat", {"listen": listen, "retry_component": "nat"})
+        intent_path.unlink(missing_ok=True)
 
     def finish(self, args):
         pub = key(args.vps_key)
@@ -428,13 +472,20 @@ class Deployment:
         changed = [name for name in selected if owned[name]["fingerprint"] != self.fingerprint(name)]
         if self.pending.exists():
             raise Failure("请先完成或取消待办计划。")
+        if "portbw" in changed:
+            print("保留现有 portbw 及限速。当前安装器没有不同版本的安全覆盖路径。")
+            selected.remove("portbw")
+            changed.remove("portbw")
         if changed:
             print("将检查更新的组件：" + "、".join(COMPONENTS[name][0] for name in changed))
             print("组件原有安装器可能重载相应服务；VLESS 主节点与 Xray 核心不在常规更新中重启。")
             if confirm("继续更新？"):
                 self.start(selected, update=True)
         else:
-            self.publish(replace=True)
+            with deployment_lock():
+                if self.pending.exists():
+                    raise Failure("请先完成或取消待办计划。")
+                self.publish(replace=True)
             print("没有需要更新的组件，管理菜单已切换到目标提交。")
 
 

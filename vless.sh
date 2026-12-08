@@ -5912,6 +5912,10 @@ bash "$BUNDLE_AUDIT"
 BUNDLE_TX_ACTIVE=0
 rm -rf -- "$BUNDLE_TX_DIR"
 
+if [[ "${JIESHU_MENU_INSTALL:-0}" == 1 ]]; then
+  exit 0
+fi
+
 cat <<'DONE'
 ============================================================
 ✅ 最终版已写入并安装管理模块。

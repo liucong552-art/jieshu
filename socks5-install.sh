@@ -74,6 +74,12 @@ EOF
 }
 if [[ "$ACTION" == deps ]];then install_dependencies;exit 0;fi
 if [[ "${AUTO_DEPS:-0}" == 1 ]];then
+  # The combined installer uses per-account units, never the vendor's generic daemon.
+  # A newly installed package may enable/start that daemon directly from postinst.
+  if [[ "${JIESHU_MANAGED_SOCKS5:-0}" == 1 ]] && ! command -v 3proxy >/dev/null 2>&1 &&
+     [[ "$(systemctl show -p LoadState --value 3proxy.service)" == not-found ]]; then
+    systemctl mask 3proxy.service
+  fi
   for name in 3proxy python3 nft ip ss timeout flock;do
     if ! command -v "$name" >/dev/null 2>&1;then install_dependencies;break;fi
   done

@@ -141,8 +141,10 @@ def create_node(app, api):
     if operation == "delete":
         name = choose("删除模板", [(name, name) for name in sorted(templates)])
         if name and api.confirm(f"删除模板 {name}？"):
-            del templates[name]
-            api.save(path, templates)
+            with api.deployment_lock():
+                templates = api.read(path)
+                templates.pop(name, None)
+                api.save(path, templates)
         return
     if operation == "new":
         seconds = choose("有效期单位", [("分钟", 60), ("小时", 3600), ("天", 86400)])
@@ -178,10 +180,14 @@ def create_node(app, api):
         api.run("vless_mktemp_nat.sh" if spec["kind"] == "wg" else "vless_mktemp.sh", env=env)
     if operation == "new":
         name = field("保存为模板的名称（留空跳过）")
-        if name and len(name) <= 48 and name.isprintable():
-            if name not in templates or api.confirm(f"覆盖模板 {name}？"):
-                templates[name] = spec
-                api.save(path, templates)
+        if name:
+            if len(name) > 48 or not name.isprintable():
+                raise api.Failure("节点已创建。模板名称需为不超过 48 个可显示字符。")
+            with api.deployment_lock():
+                templates = api.read(path)
+                if name not in templates or api.confirm(f"覆盖模板 {name}？"):
+                    templates[name] = spec
+                    api.save(path, templates)
 
 
 def firewall(app, api, selected_port=None):
