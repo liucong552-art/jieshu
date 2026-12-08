@@ -47,12 +47,14 @@ class ViewTests(unittest.TestCase):
                    limit="上传40Mbps 监测 / 下载18Mbps 降速保护", firewall="白名单、已封禁")
         socks = dict(main, port="41000", public="42000", label="SOCKS5", quota=1024,
                      used=1024, left=0)
+        small = dict(socks, port="41001", public="41001", quota=2 * 1024**3,
+                     used=3 * 1024, left=2 * 1024**3 - 3 * 1024)
         for width in (70, 80, 118, 180):
             with self.subTest(width=width):
-                rendered = self.capture(lambda: VIEWS["render"]([main, nat, socks]), width=width)
+                rendered = self.capture(lambda: VIEWS["render"]([main, nat, socks, small]), width=width)
                 self.assert_aligned(rendered, width)
                 for value in ("SOCKS5", "WG-NAT", "公网 42000", "北京时间", "4.00 GiB", "1.00 MiB",
-                              "用量%", "1/2", "120s", "用尽", "已封禁", "下载18Mbps",
+                              "用量%", "0.02%", "0.0001%", "1/2", "120s", "用尽", "已封禁", "下载18Mbps",
                               "标记路由异常", "清理宽限剩余"):
                     self.assertIn(value, rendered)
 

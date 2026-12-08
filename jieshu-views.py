@@ -131,8 +131,9 @@ def snapshot(api, *, check_wg=True):
                     limit = total - used
                 except (ValueError, KeyError):
                     pass
-            iplimit = int(meta.get("IP_LIMIT", "0"))
-            family = meta.get("IP_VERSION", "4")
+            ip_policy = api.fields(VLESS / "iplimit" / f"{p}.env")
+            iplimit = int(ip_policy.get("IP_LIMIT", meta.get("IP_LIMIT", "0")))
+            family = ip_policy.get("IP_VERSION", meta.get("IP_VERSION", "4"))
             ipset = by_set.get(f"vr_il{family}_{p}")
             slots = len(ipset.get("elem", [])) if ipset is not None else None
             wg = meta.get("LANDING") == "nat"
@@ -150,7 +151,7 @@ def snapshot(api, *, check_wg=True):
             nodes.append(dict(kind="vless", label="WG-NAT" if wg else "VLESS", port=p, id=file.stem,
                               main=file == path, unit="xray.service" if file == path else f"{file.stem}.service",
                               expires=expire, quota=total, used=used, left=limit, slots=slots, iplimit=iplimit,
-                              sticky=meta.get("IP_STICKY_SECONDS"),
+                              sticky=ip_policy.get("IP_STICKY_SECONDS", meta.get("IP_STICKY_SECONDS")),
                               interval=int(q.get("RESET_INTERVAL_SECONDS", "0")),
                               reset=int(q.get("NEXT_RESET_EPOCH", "0")),
                               pending=missing_quota or q.get("REBUILD_PENDING") == "1",
@@ -259,7 +260,13 @@ def render(nodes):
         quota_state = ("不限量" if unlimited else "配置异常" if n["quota"] <= 0 else
                        "待恢复" if n["pending"] else "无法确认" if n["left"] is None else
                        "用尽" if n["left"] == 0 else "正常")
-        percent = "—" if unlimited else "未知" if n["used"] is None or not n["quota"] else f"{n['used'] / n['quota']:.1%}"
+        if unlimited:
+            percent = "—"
+        elif n["used"] is None or n["quota"] <= 0:
+            percent = "未知"
+        else:
+            ratio = n["used"] / n["quota"]
+            percent = f"{ratio:.4%}" if 0 < ratio < 0.0001 else f"{ratio:.2%}"
         slots = "未启用" if not n["iplimit"] else f"{n['slots'] if n['slots'] is not None else '?'}/{n['iplimit']}"
         sticky = f"{n['sticky']}s" if n["iplimit"] and n.get("sticky") else "—"
         wg = n["wg"] or "—"
