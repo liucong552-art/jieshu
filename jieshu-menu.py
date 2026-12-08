@@ -30,6 +30,15 @@ def choose_number(values, *, port_entry=False, prompt="请选择: "):
         print("请选择列表里的编号。")
 
 
+def submenu(api, title, rows, handle):
+    while (action := choose(title, rows)) is not None:
+        try:
+            if handle(action) is False:
+                return
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"未完成：{error}")
+
+
 def field(prompt, default=""):
     return input(f"{prompt}{' [' + default + ']' if default else ''}: ").strip() or default
 
@@ -65,11 +74,13 @@ def select_modules(api, current, extra):
 
 
 def installation(app, api):
-    role = choose("安装或补装", [("普通 VLESS", "vless"), ("VLESS + WG-NAT", "wg"),
-                            ("WireGuard NAT 出口", "nat"), ("独立 SOCKS5", "socks"),
-                            ("自选组件", "custom"), ("高级 WG-NAT 部署", "advanced")])
-    if role is None:
-        return
+    rows = [("普通 VLESS", "vless"), ("VLESS + WG-NAT", "wg"),
+            ("WireGuard NAT 出口", "nat"), ("独立 SOCKS5", "socks"),
+            ("自选组件", "custom"), ("高级 WG-NAT 部署", "advanced")]
+    submenu(api, "安装或补装", rows, lambda role: install_role(app, api, role))
+
+
+def install_role(app, api, role):
     presets = {
         "vless": (["vless"], ["vless-traffic", "vless-abuse", "portbw"]),
         "wg": (["wg-tools"], ["vless-traffic", "vless-abuse", "portbw"]),
@@ -108,6 +119,7 @@ def installation(app, api):
                                         1, 65535, optional=True)
     print("选定：" + "、".join(api.COMPONENTS[name][0] for name in app.plan([*required, *selected])))
     app.start([*required, *selected], options=options)
+    return False
 
 
 def node_rows(api, which=None):
@@ -122,9 +134,9 @@ def node_rows(api, which=None):
             tag = path.stem
             if re.fullmatch(r"[A-Za-z0-9_.-]+", tag) and meta.get("PORT"):
                 identity = hashlib.sha256("\0".join((tag, meta.get("CREATE_EPOCH", ""), meta.get("UUID", ""))).encode()).hexdigest()[:32]
-                item = {"kind": "vless", "port": str(api.port(meta["PORT"])), "id": tag, "main": False,
-                        "instance": identity}
                 flavor = "WG-NAT" if meta.get("LANDING") == "nat" else "VLESS"
+                item = {"kind": "vless", "port": str(api.port(meta["PORT"])), "id": tag, "main": False,
+                        "instance": identity, "label": flavor}
                 rows.append((f"{flavor} · {meta.get('ID', tag)} · {item['port']}", item))
     if which in (None, "socks5") and api.installed("socks5"):
         for path in sorted(Path("/var/lib/socks5-manager/nodes").glob("*.json")):
@@ -141,16 +153,25 @@ def create_node(app, api):
              ("VLESS WG-NAT 临时节点", "wg", api.installed("wg-tools")),
              ("SOCKS5 账号", "socks5", api.installed("socks5"))]
     path = api.STATE / "templates.json"
-    templates = api.read(path)
-    choices = [(label, ("new", kind)) for label, kind, present in kinds if present]
     allowed = {kind for _, kind, present in kinds if present}
-    choices += [(f"模板 · {name}（{spec['kind']}）", ("load", name))
-                for name, spec in sorted(templates.items()) if spec["kind"] in allowed]
-    if templates:
-        choices.append(("删除模板", ("delete", "")))
-    selected = choose("创建节点", choices)
-    if selected is None:
-        return
+    while True:
+        templates = api.read(path)
+        choices = [(label, ("new", kind)) for label, kind, present in kinds if present]
+        choices += [(f"模板 · {name}（{spec['kind']}）", ("load", name))
+                    for name, spec in sorted(templates.items()) if spec["kind"] in allowed]
+        if templates:
+            choices.append(("删除模板", ("delete", "")))
+        selected = choose("创建节点", choices)
+        if selected is None:
+            return
+        try:
+            if create_selected_node(app, api, path, templates, selected) is False:
+                return
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"未完成：{error}")
+
+
+def create_selected_node(app, api, path, templates, selected):
     operation, value = selected
     if operation == "delete":
         name = choose("删除模板", [(name, name) for name in sorted(templates)])
@@ -176,10 +197,8 @@ def create_node(app, api):
     else:
         spec = templates[value]
     keep = False
-    while True:
-        fixed = integer(api, "监听端口（留空自动分配）", 1, 65535, optional=True)
-        if not fixed:
-            break
+    fixed = integer(api, "监听端口（留空自动分配）", 1, 65535, optional=True)
+    while fixed:
         check = json.loads(api.run(POLICY, "inspect", fixed, capture=True))
         if not check["reasons"]:
             break
@@ -199,6 +218,8 @@ def create_node(app, api):
             limiter(app, api, fixed, owned=False)
         elif change is None:
             return
+        elif change == "retry":
+            fixed = integer(api, "监听端口（留空自动分配）", 1, 65535, optional=True)
     env = {"D": spec["duration"], "IP_LIMIT": spec["ip_limit"], "IP_STICKY_SECONDS": spec["sticky"]}
     if keep:
         env["JIESHU_KEEP_PORT_RULES"] = "1"
@@ -221,12 +242,14 @@ def create_node(app, api):
         name = field("保存为模板的名称（留空跳过）")
         if name:
             if len(name) > 48 or not name.isprintable():
-                raise api.Failure("节点已创建。模板名称需为不超过 48 个可显示字符。")
+                print("节点已创建。模板名称需为不超过 48 个可显示字符。")
+                return False
             with api.deployment_lock():
                 templates = api.read(path)
                 if name not in templates or api.confirm(f"覆盖模板 {name}？"):
                     templates[name] = spec
                     api.save(path, templates)
+    return False
 
 
 POLICY = "/usr/local/lib/jieshu-portstate.py"
@@ -246,7 +269,12 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
         if api.installed("socks5"):
             rows.append(("从 SOCKS5 成功访问历史创建白名单", "white-history"))
         rows.append(("批量解除全部来源白名单", "white-clear"))
-    operation = choose("访问限制", rows)
+    labels = {action: label for label, action in rows}
+    submenu(api, "访问限制", rows,
+            lambda op: firewall_action(app, api, op, labels[op], selected_port, owned, owner))
+
+
+def firewall_action(app, api, operation, label, selected_port, owned, owner):
     if operation == "white-clear":
         report = app.script("jieshu-admin.sh", "white-list", capture=True)
         view = runpy.run_path(str(Path(__file__).with_name("jieshu-views.py")))["firewall_view"]
@@ -256,8 +284,6 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
         return
     if operation == "white-history":
         runpy.run_path(str(app.source / "jieshu-history.py"))["menu"](app, api, integer)
-        return
-    if not operation:
         return
     if operation.endswith("-list"):
         report = app.script("jieshu-admin.sh", operation, capture=True)
@@ -281,8 +307,7 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
             raise api.Failure("至少输入一个放行地址。")
         env.update(PROTO=proto, IPS4=" ".join(str(ipaddress.IPv4Address(item)) for item in v4),
                    IPS6=" ".join(str(ipaddress.IPv6Address(item)) for item in v6))
-    action_label = dict((action, label) for label, action in rows)[operation]
-    if api.confirm(f"{action_label}，目标本机端口 {p}，继续？"):
+    if api.confirm(f"{label}，目标本机端口 {p}，继续？"):
         if owned and selected_port and operation == "pause":
             owner = owner or api.run(POLICY, "identity", p, capture=True)
             api.run(POLICY, "pause", p, owner)
@@ -313,9 +338,11 @@ def auto_limit_args(options):
 
 
 def limit_history(api, port=None):
-    scope = choose("查询时段", [("最近 24 小时", "recent"), ("全部留存日志", "all")])
-    if not scope:
-        return
+    submenu(api, "查询时段", [("最近 24 小时", "recent"), ("全部留存日志", "all")],
+            lambda scope: limit_history_query(api, port, scope))
+
+
+def limit_history_query(api, port, scope):
     args = ["journalctl", "--no-pager", "-u", "portbw-tbf.service", "-o", "short-iso"]
     if scope == "recent":
         args.append("--since=24 hours ago")
@@ -337,13 +364,15 @@ def live_limit(api, port, view):
 
 
 def batch_limit(app, api):
-    action = choose("批量端口限速", [("为 WG-NAT 临时节点设置自动限速", "wg"),
-                                    ("解除本机全部 portbw 限速", "clear")])
+    submenu(api, "批量端口限速", [("为 WG-NAT 临时节点设置自动限速", "wg"),
+                                  ("解除本机全部 portbw 限速", "clear")],
+            lambda action: batch_limit_action(app, api, action))
+
+
+def batch_limit_action(app, api, action):
     if action == "clear":
         if api.confirm("解除本机所有 portbw 限速（包括独立策略）？"):
             app.script("portbw-install.sh", "clear")
-        return
-    if action != "wg":
         return
     targets = [n for label, n in node_rows(api, "vless") if label.startswith("WG-NAT · ")]
     protected = {22, 443}
@@ -378,9 +407,11 @@ def limiter(app, api, selected_port=None, *, owned=True, owner=None):
                ("启用自动限速", "auto"), ("关闭自动限速", "off"), ("取消此端口限速", "del")]
     if not selected_port:
         actions.extend((("核查全部限速的内核规则", "audit"), ("批量限速", "batch")))
-    action = choose("端口限速", actions)
-    if not action:
-        return
+    submenu(api, "端口限速", actions,
+            lambda action: limit_action(app, api, action, selected_port, owned, owner))
+
+
+def limit_action(app, api, action, selected_port, owned, owner):
     if action in ("report", "audit", "auto-status", "live"):
         view = runpy.run_path(str(app.source / "jieshu-views.py"))["limit_view"]
         if action == "audit":
@@ -486,8 +517,12 @@ def node_action(app, api, node):
         count = integer(api, "最近日志行数", 1, 1000, default="80")
         execute("journalctl", "--no-pager", "-u", unit, "-n", count, "-o", "short-iso", env={"TZ": "Asia/Shanghai"})
     elif action == "show":
-        execute("socks5", "show", name) if socks else execute(
-            "vless_audit.sh", *(("--tag", name) if not node["main"] else ()))
+        if socks:
+            result = execute("socks5", "show", name, capture=True, check=False)
+        else:
+            result = execute("vless_audit.sh", *(("--tag", name) if not node["main"] else ()),
+                             env={"COLUMNS": "240"}, capture=True, check=False)
+        runpy.run_path(str(app.source / "jieshu-views.py"))["node_detail"](node, result)
     elif action == "link":
         if socks:
             execute("socks5", "link", name)
@@ -536,21 +571,21 @@ def node_action(app, api, node):
         days = integer(api, "查询天数" if socks else "查询天数（0 查创建以来留存日志）",
                        1 if socks else 0, 90, default="7")
         if socks:
-            report = choose("访问审计", [("访问概览", "access"), ("完整域名排行", "access-domains"),
-                                       ("错误码与明细", "access-errors")])
-            if report:
+            def access_audit(report):
                 flags = []
                 if report == "access-errors":
                     count = integer(api, "错误明细条数（0 显示全部）", 0, 10000, default="50")
                     flags = ["--all"] if count == "0" else ["--limit", count]
                 execute("socks5", report, p, days, *flags)
+            submenu(api, "访问审计", [("访问概览", "access"), ("完整域名排行", "access-domains"),
+                                  ("错误码与明细", "access-errors")], access_audit)
         else:
             execute("vless-abuse", env={"PORT": p, "DAYS": days})
     elif action == "traffic":
-        mode = choose("每日流量查询", [("查看逐日明细", "table"), ("显示完整历史 JSON", "json")])
-        if mode:
+        def node_traffic(mode):
             execute("socks5-traffic" if socks else "vless_traffic", "main" if node["main"] else p,
                     *(("--json",) if mode == "json" else ()))
+        submenu(api, "每日流量查询", [("查看逐日明细", "table"), ("显示完整历史 JSON", "json")], node_traffic)
     elif action == "delete":
         if api.confirm(f"永久删除节点 {name}（端口 {p}）及其配额和 IP 限制？"):
             if socks:
@@ -609,19 +644,23 @@ def overview(api, app, views):
 
 
 def node_batches(app, api, views):
-    _, nodes = views["snapshot"](api, check_wg=False)
+    submenu(api, "批量操作与待清理节点", [("查看并重试待清理节点", "retry"),
+                                      ("清空全部 VLESS 临时节点", "vless"),
+                                      ("清空全部 SOCKS5 节点", "socks5")],
+            lambda action: node_batch_action(api, views, action))
+
+
+def node_batch_action(api, views, action):
     rows = node_rows(api)
-    by_id = {(n["kind"], n["id"]): n for _, n in rows}
-    pending = [by_id[(n["kind"], n["id"])] for n in nodes if n["deleting"] and (n["kind"], n["id"]) in by_id]
-    action = choose("批量操作与待清理节点", [("查看并重试待清理节点", "retry"),
-                                          ("清空全部 VLESS 临时节点", "vless"),
-                                          ("清空全部 SOCKS5 节点", "socks5")])
     if action == "retry":
+        _, nodes = views["snapshot"](api, check_wg=False)
+        by_id = {(n["kind"], n["id"]): n for _, n in rows}
+        pending = [by_id[(n["kind"], n["id"])] for n in nodes if n["deleting"] and (n["kind"], n["id"]) in by_id]
         selection = choose("待清理端口", [(n["port"], n) for n in pending])
         if not selection or not api.confirm(f"重试永久清理端口 {selection['port']} 的原节点？"):
             return
         targets = [selection]
-    elif action in ("vless", "socks5"):
+    else:
         targets = [n for _, n in rows if n["kind"] == action and not n["main"]]
         if not targets:
             print("当前无待删除节点")
@@ -629,8 +668,6 @@ def node_batches(app, api, views):
         print("将永久删除端口："+ "、".join(n["port"] for n in targets))
         if field("输入 全部 确认永久删除") != "全部":
             return
-    else:
-        return
     failed = 0
     for node in targets:
         scope = {"JIESHU_EXPECT_INSTANCE": node["instance"]}
@@ -643,6 +680,7 @@ def node_batches(app, api, views):
             failed += 1
             print(f"端口 {node['port']} 未删除或待恢复：{error}")
     print(f"完成 {len(targets)-failed} 个，未完成 {failed} 个。")
+    return False
 
 
 def wg_manage(api, views):
@@ -662,11 +700,8 @@ def wg_manage(api, views):
         else:
             actions.extend([("查看或控制 Peer 探测", "probe"), ("编辑已有 Peer", "edit"),
                             ("删除 Peer", "delete")])
-        while action := choose(f"WireGuard 管理 · {interface}", actions):
-            try:
-                wg_action(api, views, interface, action)
-            except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
-                print(f"未完成：{error}")
+        submenu(api, f"WireGuard 管理 · {interface}", actions,
+                lambda action: wg_action(api, views, interface, action))
         if len(interfaces) == 1:
             return
 
@@ -706,15 +741,16 @@ def wg_peer_action(api, views, snapshot, peer, action):
     if action == "probe":
         options = {"status": "查看状态", "once": "立即探测", "enable": "开启定时探测", "disable": "关闭定时探测"}
         choices = [(label, mode) for mode, label in options.items()]
-        while mode := choose(f"探测操作 · {name} · {peer['allowed']}", choices):
+        def probe_action(mode):
             if mode in ("enable", "disable") and not api.confirm(f"{options[mode]} · {name}？"):
-                continue
+                return
             if mode == "status":
                 views["wg_probe_status"](peer)
-                continue
+                return
             result = json.loads(api.run("jieshu-wg", "probe", interface, mode, name, expected, "--json", capture=True))
             peer["probe"] = result["enabled"]
             views["wg_probe_status"](peer, result if mode == "once" else None)
+        submenu(api, f"探测操作 · {name} · {peer['allowed']}", choices, probe_action)
     elif action == "delete":
         print("将删除以下接入服务器")
         views["render_wg"](snapshot, [peer])
@@ -777,15 +813,19 @@ def menu(app, api):
             elif action == "create":
                 create_node(app, api)
             elif action == "manage":
-                value = field("本机或公网映射端口（留空返回）")
-                if value:
-                    manage_node(app, api, find_port(api, value))
+                while (value := field("本机或公网映射端口（0 或留空返回）")) not in ("", "0"):
+                    try:
+                        manage_node(app, api, find_port(api, value))
+                    except api.Failure as error:
+                        print(f"未完成：{error}")
             elif isinstance(action, tuple) and action[0] == "port":
                 manage_node(app, api, find_port(api, action[1]))
             elif action == "overview":
                 overview(api, app, views)
             elif action == "reset-time":
-                views["reset_view"](api, choose, lambda: integer(api, "本机端口", 1, 65535, optional=True))
+                rows = [("按端口", "port"), ("按最近重置时间", "reset"), ("只看指定端口", "selected")]
+                submenu(api, "重置时间查询", rows, lambda sort: views["reset_view"](
+                    api, sort, lambda: integer(api, "本机端口", 1, 65535, optional=True)))
             elif action == "doctor":
                 views["diagnose"](app, api)
             elif action == "batch":

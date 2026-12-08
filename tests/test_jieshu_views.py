@@ -38,6 +38,42 @@ class ViewTests(unittest.TestCase):
                 self.assertEqual(width, start, line)
         self.assertIsNotNone(width)
 
+    def test_vless_details_keep_selected_wrapped_row_precision_and_audit_status(self):
+        tag = "vless-temp-a-long-name-that-needs-wrapping"
+        rows = [
+            list(VIEWS["VLESS_DETAIL"]),
+            ["main/xray.service", "active", "443", "4", "yes", "none", "-", "-", "-", "-", "permanent",
+             "-", "-", "-", "-"],
+            [tag[:22], "failed", "43000", "6", "no", "stale", "8.00GiB", "10.50KiB", "7.99GiB",
+             "0.0001%", "31d00h00m05s", "2027-01-01 09:00:36", "2", "0", "33"],
+            [tag[22:], "", "", "", "", "", "", "", "", "", "", "", "", "", ""],
+        ]
+        frame = lambda row: "┃" + "│".join(row) + "┃"
+        report = "\n".join([frame(rows[0]), "┣━┫", frame(rows[1]), "┣━┫",
+                            frame(rows[2]), frame(rows[3]), "┗━┛"])
+        node = {"main": False, "id": tag, "kind": "vless", "label": "WG-NAT"}
+        result = SimpleNamespace(stdout=report, stderr="", returncode=1)
+        for width in (70, 118, 160):
+            with self.subTest(width=width):
+                rendered = self.capture(lambda: VIEWS["node_detail"](node, result), width=width)
+                self.assert_aligned(rendered, width)
+                for value in (tag, "WG-NAT", "10.50KiB", "0.0001%", "2027-01-01 09:00:36",
+                              "33s", "31天0时0分5秒", "状态异常", "退出码 1"):
+                    self.assertIn(value, rendered)
+                self.assertNotIn("main/xray.service", rendered)
+
+    def test_socks_details_preserve_exact_bytes_and_unknown_live_quota(self):
+        data = dict(id="lab", created=1704067200, unit_active=True, sticky=22, pending=False,
+                    quota=dict(original=1099511627777, saved=15, realtime_available=False,
+                               live_used=None, remaining_estimate=1099511627762))
+        node = {"kind": "socks5"}
+        result = SimpleNamespace(stdout=json.dumps(data), stderr="", returncode=0)
+        rendered = self.capture(lambda: VIEWS["node_detail"](node, result), width=70)
+        self.assert_aligned(rendered, 70)
+        for value in ("2024-01-01 08:00:00", "1,099,511,627,777 B", "1,099,511,627,762 B",
+                      "估算剩余", "未知", "实时计数可用", "22s"):
+            self.assertIn(value, rendered)
+
     def test_overview_keeps_fields_at_narrow_and_wide_widths(self):
         main = dict(port="443", label="VLESS", status="运行中", ttl=None, expires=None,
                     quota=None, used=None, left=None, pending=False, slots=None, iplimit=0,
@@ -115,7 +151,7 @@ class ViewTests(unittest.TestCase):
         api = type("NoKernelQueries", (), {"run": lambda *_: self.fail("unexpected kernel probe")})()
         with patch.dict(VIEWS["reset_view"].__globals__, {"reset_records": lambda _: [unlimited, valid, broken]}), \
                 patch.object(VIEWS["time"], "time", return_value=200):
-            rendered = self.capture(lambda: VIEWS["reset_view"](api, lambda *_: "reset", lambda: self.fail("unexpected port prompt")))
+            rendered = self.capture(lambda: VIEWS["reset_view"](api, "reset", lambda: self.fail("unexpected port prompt")))
         self.assert_aligned(rendered, 120)
         self.assertLess(rendered.index("45000"), rendered.index("443"))
         for value in ("下次重置（北京时间）", "等待重置", "不限量", "配置异常"):
