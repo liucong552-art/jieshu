@@ -127,15 +127,15 @@ vless_traffic 40002 --json
 up / down 分别为上传 / 下载；没有自动降速日志不代表基础限速失效。可查历史受 journald 轮替、容量和保留策略限制。
 
 ```bash
-TZ=Asia/Shanghai journalctl -u portbw-watch.service --since '24 hours ago' --no-pager -o short-iso | grep -E '自动降速|恢复基础速度|失败|Error|Traceback' || echo '最近24小时没有匹配的降速、恢复或报错日志'
+TZ=Asia/Shanghai journalctl -u portbw-tbf.service --since '24 hours ago' --no-pager -o short-iso | grep -E '自动降速|恢复基础速度|失败|Error|Traceback' || echo '最近24小时没有匹配的降速、恢复或报错日志'
 ```
 
 ```bash
-PORT=40002; TZ=Asia/Shanghai journalctl -u portbw-watch.service --since '24 hours ago' --no-pager -o short-iso | grep -E "${PORT} (up|down): (自动降速|恢复基础速度)" || echo "最近24小时端口 ${PORT} 没有降速或恢复记录"
+PORT=40002; TZ=Asia/Shanghai journalctl -u portbw-tbf.service --since '24 hours ago' --no-pager -o short-iso | grep -E "${PORT} (up|down): (自动降速|恢复基础速度)" || echo "最近24小时端口 ${PORT} 没有降速或恢复记录"
 ```
 
 ```bash
-PORT=40002; TZ=Asia/Shanghai journalctl -u portbw-watch.service --no-pager -o short-iso | grep -E "${PORT} (up|down): (自动降速|恢复基础速度)" || echo "端口 ${PORT} 没有尚存的降速或恢复历史记录"
+PORT=40002; TZ=Asia/Shanghai journalctl -u portbw-tbf.service --no-pager -o short-iso | grep -E "${PORT} (up|down): (自动降速|恢复基础速度)" || echo "端口 ${PORT} 没有尚存的降速或恢复历史记录"
 ```
 
 </details>
@@ -487,6 +487,8 @@ TZ=Asia/Shanghai journalctl -u pq-reset.service -n 50 --no-pager
 
 <a id="portbw"></a>
 
+portbw 使用 Linux TBF 队列对指定的本机端口限速，上传和下载分别控制。首次使用请先[安装 portbw](#portbw-install)。
+
 ### 自动限速标准：40→18 Mbps，持续 45 秒触发
 
 在实际需要限速的服务器执行；示例端口为 `40000`。整行复制即可：
@@ -507,7 +509,7 @@ portbw auto set 40000 --up 40 --down 40 --trigger 100 --after 45s --auto-up 18 -
 扫描本机标记为 `LANDING=nat` 的 VLESS 临时节点。只改下面命令开头的参数。`UP` / `DOWN` 是基础上传 / 下载限速，`AUTO_UP` / `AUTO_DOWN` 是触发后的限速，单位均为 Mbps。`TRIGGER` 是基础限速的百分比，`AFTER` 是连续触发时间，`HOLD` 是滚动保护时间，`COOLDOWN` 是冷却时间，时长须带单位（如 `60s`）。降速值须低于对应的基础限速。参数一致且规则健康时，重复执行保留当前计时。
 
 ```bash
-UP=40 DOWN=40 TRIGGER=100 AFTER=60s AUTO_UP=18 AUTO_DOWN=18 HOLD=120s COOLDOWN=0s python3 -IB -c 'exec("import json\nimport os\nfrom pathlib import Path\nimport re\nimport runpy\nimport shutil\nimport subprocess\nimport sys\n\nPROGRAM = Path(\"/usr/local/lib/portbw/portbw.py\")\nCLI = Path(\"/usr/local/sbin/portbw\")\nCONFIG = Path(\"/etc/portbw/config.json\")\nif os.geteuid() != 0:\n    sys.exit(\"请在 VPS 的 root SSH 终端执行。\")\nos.umask(0o077)\nfor key in list(os.environ):\n    if key.startswith(\"PORTBW_\"):\n        del os.environ[key]\nos.environ[\"PATH\"] = \"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n\n\ndef native(required):\n    if PROGRAM.is_symlink() or (CLI.is_symlink() and CLI.resolve() != PROGRAM):\n        raise ValueError(\"portbw 的安装路径与 jieshu 不一致。\")\n    if not PROGRAM.is_file():\n        raise ValueError(\"找不到 jieshu 正式版 portbw 程序。\")\n    module = runpy.run_path(str(PROGRAM))\n    if any(not callable(module.get(name)) for name in required.split()):\n        raise ValueError(\"已安装的 portbw 版本不支持本命令。\")\n    return module\n\n\ndef run(*args, capture=False):\n    return subprocess.run(args, check=True, text=True, capture_output=capture, timeout=150).stdout\n\n\ndef run_main():\n    try:\n        main()\n    except Exception as error:\n        print(f\"操作停止：{error}\", file=sys.stderr)\n        sys.exit(1)\n\n\ndef main():\n    from types import SimpleNamespace\n\n    ports = {}\n    protected = {22, 443}\n    connection = os.environ.get(\"SSH_CONNECTION\", \"\").split()\n    if len(connection) == 4 and connection[-1].isdigit():\n        protected.add(int(connection[-1]))\n    for path in sorted(Path(\"/var/lib/vless-reality/temp\").glob(\"vless-temp-*.env\")):\n        if path.is_symlink() or not path.is_file():\n            raise ValueError(f\"异常节点文件 {path.name}\")\n        values = {}\n        for line in path.read_text(encoding=\"utf-8\").splitlines():\n            key, _, value = line.partition(\"=\")\n            if key in (\"PORT\", \"LANDING\"):\n                if key in values:\n                    raise ValueError(f\"{path.name} 的 {key} 重复\")\n                values[key] = value\n        value = values.get(\"PORT\", \"\")\n        if not re.fullmatch(r\"[1-9][0-9]{0,4}\", value) or int(value) > 65535:\n            raise ValueError(f\"{path.name} 端口格式无效\")\n        port = int(value)\n        landing = values.get(\"LANDING\", \"\")\n        if landing not in (\"\", \"local\", \"nat\") or (not landing and path.name.startswith((\"vless-temp-nat-\", \"vless-temp-sync-nat-\"))):\n            raise ValueError(f\"{path.name} 的出口类型不明确\")\n        if port in ports:\n            raise ValueError(f\"端口 {port} 对应多个节点\")\n        ports[port] = landing == \"nat\"\n    targets = sorted(port for port, nat in ports.items() if nat)\n    if not targets:\n        print(\"没有 LANDING=nat 的 VLESS 节点。\")\n        return\n    if protected.intersection(targets):\n        raise ValueError(\"NAT 清单包含 SSH 或默认主节点的受保护端口\")\n    m = native(\"lock cfg records auto_options commit audit_one report_all\")\n    parameters = (\"UP\", \"DOWN\", \"TRIGGER\", \"AFTER\", \"AUTO_UP\", \"AUTO_DOWN\", \"HOLD\", \"COOLDOWN\")\n    rates = SimpleNamespace(**{key.lower(): os.environ[key] for key in parameters})\n    options = m[\"auto_options\"](rates)\n    with m[\"lock\"]():\n        cfg, records = m[\"cfg\"](), m[\"records\"]()\n        if not cfg[\"tc_enabled\"]:\n            raise ValueError(\"自动限速需要启用 tc 的 portbw\")\n        for port in targets:\n            current = records.get(port)\n            if current and current.get(\"auto\") == options and m[\"audit_one\"](port, current, cfg)[0] == \"OK\":\n                print(f\"{port} 配置已一致，保留当前计时。\")\n                continue\n            m[\"commit\"](port, options[\"base\"][\"up\"], options[\"base\"][\"down\"], cfg, auto=options)\n            print(f\"{port} 已设为基础上传/下载 {rates.up}/{rates.down} Mbps，降速后 {rates.auto_up}/{rates.auto_down} Mbps。\")\n        m[\"report_all\"](cfg)\n\n\nrun_main()\n")'
+UP=40 DOWN=40 TRIGGER=100 AFTER=60s AUTO_UP=18 AUTO_DOWN=18 HOLD=120s COOLDOWN=0s env -u PORTBW_STATE_DIR -u PORTBW_RUN_DIR flock -w 120 /run/vless-reality/temp.lock python3 -IB -c 'exec("import os\nfrom pathlib import Path\nimport re\nimport subprocess\nimport sys\n\ncli = Path(\"/usr/local/sbin/portbw\")\nif os.geteuid() != 0:\n    sys.exit(\"请在 VPS 的 root SSH 终端执行。\")\nif cli.resolve() != Path(\"/usr/local/lib/portbw-tbf/portbw.py\") or not cli.is_file():\n    sys.exit(\"请先安装 jieshu 的 portbw。\")\n\n\ndef main():\n    ports = {}\n    protected = {22, 443}\n    connection = os.environ.get(\"SSH_CONNECTION\", \"\").split()\n    if len(connection) == 4 and connection[-1].isdigit():\n        protected.add(int(connection[-1]))\n    for path in sorted(Path(\"/var/lib/vless-reality/temp\").glob(\"vless-temp-*.env\")):\n        if path.is_symlink() or not path.is_file():\n            raise ValueError(f\"异常节点文件 {path.name}\")\n        values = {}\n        for line in path.read_text(encoding=\"utf-8\").splitlines():\n            key, _, value = line.partition(\"=\")\n            if key in (\"PORT\", \"LANDING\"):\n                if key in values:\n                    raise ValueError(f\"{path.name} 的 {key} 重复\")\n                values[key] = value\n        value = values.get(\"PORT\", \"\")\n        if not re.fullmatch(r\"[1-9][0-9]{0,4}\", value) or int(value) > 65535:\n            raise ValueError(f\"{path.name} 端口格式无效\")\n        port = int(value)\n        landing = values.get(\"LANDING\", \"\")\n        if landing not in (\"\", \"local\", \"nat\") or (not landing and path.name.startswith((\"vless-temp-nat-\", \"vless-temp-sync-nat-\"))):\n            raise ValueError(f\"{path.name} 的出口类型不明确\")\n        if port in ports:\n            raise ValueError(f\"端口 {port} 对应多个节点\")\n        ports[port] = landing == \"nat\"\n    targets = sorted(port for port, nat in ports.items() if nat)\n    if not targets:\n        print(\"没有 LANDING=nat 的 VLESS 节点。\")\n        return\n    if protected.intersection(targets):\n        raise ValueError(\"NAT 清单包含 SSH 或默认主节点的受保护端口\")\n    parameters = (\"UP\", \"DOWN\", \"TRIGGER\", \"AFTER\", \"AUTO_UP\", \"AUTO_DOWN\", \"HOLD\", \"COOLDOWN\")\n    options = []\n    for key in parameters:\n        options.extend((\"--\" + key.lower().replace(\"_\", \"-\"), os.environ[key]))\n    for port in targets:\n        subprocess.run([str(cli), \"auto\", \"set\", str(port), *options], check=True)\n\n\ntry:\n    main()\nexcept (OSError, ValueError, subprocess.CalledProcessError) as exc:\n    sys.exit(f\"批量操作停止：{exc}\")\n")'
 ```
 
 </details>
@@ -518,7 +520,7 @@ UP=40 DOWN=40 TRIGGER=100 AFTER=60s AUTO_UP=18 AUTO_DOWN=18 HOLD=120s COOLDOWN=0
 解除本机所有由 `portbw` 管理的自动和静态限速，包括 NAT、普通节点和手动添加的端口。`portbw` 服务和节点继续运行。
 
 ```bash
-python3 -IB -c 'exec("import json\nimport os\nfrom pathlib import Path\nimport re\nimport runpy\nimport shutil\nimport subprocess\nimport sys\n\nPROGRAM = Path(\"/usr/local/lib/portbw/portbw.py\")\nCLI = Path(\"/usr/local/sbin/portbw\")\nCONFIG = Path(\"/etc/portbw/config.json\")\nif os.geteuid() != 0:\n    sys.exit(\"请在 VPS 的 root SSH 终端执行。\")\nos.umask(0o077)\nfor key in list(os.environ):\n    if key.startswith(\"PORTBW_\"):\n        del os.environ[key]\nos.environ[\"PATH\"] = \"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n\n\ndef native(required):\n    if PROGRAM.is_symlink() or (CLI.is_symlink() and CLI.resolve() != PROGRAM):\n        raise ValueError(\"portbw 的安装路径与 jieshu 不一致。\")\n    if not PROGRAM.is_file():\n        raise ValueError(\"找不到 jieshu 正式版 portbw 程序。\")\n    module = runpy.run_path(str(PROGRAM))\n    if any(not callable(module.get(name)) for name in required.split()):\n        raise ValueError(\"已安装的 portbw 版本不支持本命令。\")\n    return module\n\n\ndef run(*args, capture=False):\n    return subprocess.run(args, check=True, text=True, capture_output=capture, timeout=150).stdout\n\n\ndef run_main():\n    try:\n        main()\n    except Exception as error:\n        print(f\"操作停止：{error}\", file=sys.stderr)\n        sys.exit(1)\n\n\ndef main():\n    m = native(\"lock cfg records commit report_all\")\n    with m[\"lock\"]():\n        cfg, records = m[\"cfg\"](), m[\"records\"]()\n        for port in sorted(records):\n            m[\"commit\"](port, 0, 0, cfg, deleting=True)\n            print(f\"{port} 的 portbw 限速已解除。\")\n        if m[\"records\"]():\n            raise ValueError(\"仍有端口策略，未完成解除\")\n        m[\"report_all\"](cfg)\n    print(f\"已解除全部 {len(records)} 个端口的 portbw 限速。\")\n\n\nrun_main()\n")'
+bash /root/portbw-install.sh clear
 ```
 
 </details>
@@ -526,10 +528,10 @@ python3 -IB -c 'exec("import json\nimport os\nfrom pathlib import Path\nimport r
 <details>
 <summary>卸载 portbw 并清理专属残留</summary>
 
-解除本机所有 `portbw` 限速，卸载其服务、程序、配置和状态，并清理专属 nftables 和 tc 资源。检测到其他程序的 tc 过滤器时保留共享 `clsact`；若专属 nft 表中有归属不明的规则，命令会停止。
+解除各端口限速并移除 portbw 的 systemd 服务、程序和策略文件。卸载保留网卡上的共享 `clsact`。
 
 ```bash
-python3 -IB -c 'exec("import json\nimport os\nfrom pathlib import Path\nimport re\nimport runpy\nimport shutil\nimport subprocess\nimport sys\n\nPROGRAM = Path(\"/usr/local/lib/portbw/portbw.py\")\nCLI = Path(\"/usr/local/sbin/portbw\")\nCONFIG = Path(\"/etc/portbw/config.json\")\nif os.geteuid() != 0:\n    sys.exit(\"请在 VPS 的 root SSH 终端执行。\")\nos.umask(0o077)\nfor key in list(os.environ):\n    if key.startswith(\"PORTBW_\"):\n        del os.environ[key]\nos.environ[\"PATH\"] = \"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n\n\ndef native(required):\n    if PROGRAM.is_symlink() or (CLI.is_symlink() and CLI.resolve() != PROGRAM):\n        raise ValueError(\"portbw 的安装路径与 jieshu 不一致。\")\n    if not PROGRAM.is_file():\n        raise ValueError(\"找不到 jieshu 正式版 portbw 程序。\")\n    module = runpy.run_path(str(PROGRAM))\n    if any(not callable(module.get(name)) for name in required.split()):\n        raise ValueError(\"已安装的 portbw 版本不支持本命令。\")\n    return module\n\n\ndef run(*args, capture=False):\n    return subprocess.run(args, check=True, text=True, capture_output=capture, timeout=150).stdout\n\n\ndef run_main():\n    try:\n        main()\n    except Exception as error:\n        print(f\"操作停止：{error}\", file=sys.stderr)\n        sys.exit(1)\n\n\nUNITS = (\"portbw-watch.timer\", \"portbw-watch.service\", \"portbw-restore.service\")\nUNIT_DIR = Path(\"/etc/systemd/system\")\nDIRECTORIES = tuple(map(Path, (\"/usr/local/lib/portbw\", \"/etc/portbw\", \"/var/lib/portbw\",\n                              \"/var/lib/portbw-resident-release\", \"/run/portbw\")))\n\n\ndef state(unit):\n    text = run(\"systemctl\", \"show\", unit, \"-p\", \"LoadState\", \"-p\", \"ActiveState\",\n               \"-p\", \"FragmentPath\", \"-p\", \"DropInPaths\", capture=True)\n    values = dict(line.split(\"=\", 1) for line in text.splitlines() if \"=\" in line)\n    expected = UNIT_DIR / unit\n    if values[\"FragmentPath\"] not in (\"\", str(expected)) or values[\"DropInPaths\"]:\n        raise ValueError(f\"{unit} 存在其他安装位置或自定义配置，请先核对\")\n    if values[\"LoadState\"] not in (\"loaded\", \"not-found\"):\n        raise ValueError(f\"{unit} 状态异常：{values['"'"'LoadState'"'"']}\")\n    return values\n\n\ndef nft_table():\n    rows = json.loads(run(\"nft\", \"-j\", \"list\", \"tables\", capture=True))[\"nftables\"]\n    present = any(r.get(\"table\", {}).get(\"family\") == \"inet\" and r[\"table\"].get(\"name\") == \"pbw_policy\" for r in rows)\n    if present:\n        return json.loads(run(\"nft\", \"-j\", \"-a\", \"list\", \"table\", \"inet\", \"pbw_policy\", capture=True))[\"nftables\"]\n    return None\n\n\ndef maybe_remove_clsact(cfg):\n    if not cfg or not cfg[\"tc_enabled\"]:\n        return\n    iface = cfg[\"iface\"]\n    rules = lambda *args: json.loads(run(\"tc\", \"-j\", *args, capture=True))\n    shared = [r for r in rules(\"qdisc\", \"show\", \"dev\", iface) if r.get(\"kind\") == \"clsact\"]\n    if not shared:\n        return\n    filters = [rules(\"filter\", \"show\", \"dev\", iface, direction) for direction in (\"ingress\", \"egress\")]\n    if any(filters) or any(q.get(k) for q in shared for k in (\"ingress_block\", \"egress_block\")):\n        print(f\"{iface} 有其他或共享的 tc 规则，保留 clsact。\")\n        return\n    run(\"tc\", \"qdisc\", \"del\", \"dev\", iface, \"clsact\")\n\n\ndef main():\n    if any(p.is_symlink() or (p.exists() and not p.is_dir()) for p in DIRECTORIES):\n        raise ValueError(\"portbw 有目录类型异常，拒绝删除\")\n    units = {name: state(name) for name in UNITS}\n    loaded = [name for name, info in units.items() if info[\"LoadState\"] == \"loaded\"]\n    active = [name for name in loaded if units[name][\"ActiveState\"] in (\"active\", \"activating\", \"reloading\")]\n    table = nft_table()\n    if PROGRAM.exists() or PROGRAM.is_symlink() or CONFIG.exists() or table is not None or loaded:\n        m = native(\"lock cfg records commit _check_owned_table\")\n        if table is not None:\n            m[\"_check_owned_table\"](table, allow_missing=True)\n        cfg = m[\"cfg\"]() if CONFIG.exists() else None\n        records = m[\"records\"]()\n        if records and not cfg:\n            raise ValueError(\"存在策略但缺少配置，无法确定限速网卡\")\n        if cfg and cfg[\"tc_enabled\"]:\n            run(\"ip\", \"link\", \"show\", \"dev\", cfg[\"iface\"], capture=True)\n        try:\n            if loaded:\n                run(\"systemctl\", \"stop\", *loaded)\n            with m[\"lock\"]():\n                table = nft_table()\n                if table is not None:\n                    m[\"_check_owned_table\"](table, allow_missing=True)\n                for port in sorted(m[\"records\"]()):\n                    m[\"commit\"](port, 0, 0, cfg, deleting=True)\n                    print(f\"{port} 的 portbw 限速已解除。\")\n                table = nft_table()\n                if table is not None:\n                    m[\"_check_owned_table\"](table, allow_missing=True)\n                    run(\"nft\", \"delete\", \"table\", \"inet\", \"pbw_policy\")\n                maybe_remove_clsact(cfg)\n            if loaded:\n                run(\"systemctl\", \"disable\", *loaded)\n        except Exception:\n            if active:\n                try:\n                    run(\"systemctl\", \"start\", \"--no-block\", *active)\n                except Exception as restart:\n                    print(f\"恢复原监控服务也失败：{restart}\", file=sys.stderr)\n            raise\n    elif list(Path(\"/var/lib/portbw/ports\").glob(\"*.json\")):\n        raise ValueError(\"有保存的策略但找不到程序，请先恢复同版本 portbw\")\n    for path in (CLI, Path(\"/root/portbw.py\"), Path(\"/root/portbw-install.sh\"), *(UNIT_DIR / unit for unit in UNITS)):\n        path.unlink(missing_ok=True)\n    for path in DIRECTORIES:\n        if path.exists():\n            shutil.rmtree(path)\n    run(\"systemctl\", \"daemon-reload\")\n    if nft_table() is not None or any(state(unit)[\"LoadState\"] != \"not-found\" for unit in UNITS):\n        raise ValueError(\"有 portbw nft 表或服务残留\")\n    print(\"portbw 已卸载，专属程序、服务、配置和状态已清理。\")\n\n\nrun_main()\n")'
+bash /root/portbw-install.sh uninstall
 ```
 
 </details>
@@ -537,9 +539,9 @@ python3 -IB -c 'exec("import json\nimport os\nfrom pathlib import Path\nimport r
 <details>
 <summary>自动限速参数、恢复规则与关闭自动模式</summary>
 
-上传 / 下载分别触发。100% 指本方向 40 Mbps；85% 只用于采样连续性判断，整段窗口仍需达标。保护至少 120 秒，高负载会续期；恢复后零冷却，再次触发仍需重新满足 45 秒条件。手动 set/up/down 会关闭自动模式，删除节点不会自动删除独立限速规则。仅覆盖本机端口，不覆盖任意 WG/NAT 转发；完整双向限速使用默认 nft+tc 模式。
+上传和下载分别触发。`--trigger 100` 启用饱和判断。以 40 Mbps 为例，最近 45 秒的服务端平均速率须达到 38 Mbps（基础速度的 95%），且至少 80% 的时间有排队压力。短时跌速仍计入平均值。阈值小于 100% 时，按指定百分比累计达标时间。示例中的保护时间为 120 秒，高负载会续期。恢复后零冷却，再次触发时重新计时。手动 `set/up/down` 会关闭该端口的自动模式。删除节点后，独立限速规则用 `portbw del` 移除。限速匹配本机监听端口。
 
-同一端口的 TCP/UDP、IPv4/IPv6 共用上传额度，并共用另一份下载额度，不是每种协议各分一份。静态限速中 `0` 表示该方向不限速。`--nft-only` 不支持下载限速。
+同一端口的 TCP/UDP、IPv4/IPv6 共用上传上限和下载上限。静态限速中 `0` 表示该方向不限速。
 
 实际吞吐可能受协议开销、丢包和瞬时突发影响，不能要求客户端每一瞬间都精确等于配置值。
 
@@ -629,7 +631,7 @@ socks5 watch
 
 SOCKS5 与 VLESS 使用**同一套独立 `portbw` 限速方法**，无需重复设置命令。请在**实际运行 SOCKS5 的家宽主机**先按[安装 portbw](#portbw-install)完成安装，再按[端口限速](#portbw)设置；把自动限速示例里的 `40000` 改成 SOCKS5 的**本机监听端口**（如 `41004`），即可使用相同的静态限速或 **40→18 Mbps、100% 持续 45 秒、滚动保护 120 秒、零冷却**的自动限速。查询所有端口时，同样使用前文的 `portbw report`。
 
-**注意：** 如果路由器把公网端口 `51004` 映射到家宽主机的 `41004`，限速应设置在本机端口 **`41004`**，不是公网端口 `51004`。SOCKS5 仅支持 TCP CONNECT，不支持 UDP ASSOCIATE；`portbw` 独立按本机端口管理 TCP+UDP。SOCKS5 账号创建、到期、删除均不会自动增删 `portbw` 规则；升级 `portbw` 也不会修改 SOCKS5 账号、配额和服务。已安装非本系列管理的旧版 `portbw` 的主机先参考[旧版 portbw 迁移说明](#portbw-install)安全迁移；已有受管理版本按 `preflight-upgrade` / `upgrade` 操作。
+**注意：** 如果路由器把公网端口 `51004` 映射到家宽主机的 `41004`，限速应设置在本机端口 **`41004`**，不是公网端口 `51004`。SOCKS5 仅支持 TCP CONNECT，不支持 UDP ASSOCIATE；`portbw` 独立按本机端口管理 TCP+UDP。SOCKS5 账号创建、到期、删除均不会自动增删 `portbw` 规则；SOCKS5 的账号、配额与 portbw 的限速策略各自独立。
 
 </details>
 
@@ -644,7 +646,7 @@ SOCKS5 与 VLESS 使用**同一套独立 `portbw` 限速方法**，无需重复�
 | 现象 | 先检查什么 | 后续动作 |
 |---|---|---|
 | `command not found` | 对应组件是否安装成功；是否只下载或只运行了 `check` | 查看对应安装步骤；不要为了一个可选命令重装全部节点 |
-| `portbw.py` SHA 不匹配 | 两个文件是否来自同一次下载，文件内容是否被编辑过 | 重新取得配套文件，不删除 SHA 校验 |
+| `portbw.py` SHA 不匹配 | 三个文件是否来自同一个提交，下载后是否被编辑过 | 重新取得配套文件 |
 | 服务 active / 端口监听，但客户端不通 | 域名解析、云安全组、系统防火墙、客户端链接、来源 IP 槽位和配额 | 按下面的服务 / 域名 / WG 查询继续定位；从外部设备复测 |
 | 只有某个用户突然连不上 | 是否到期、配额耗尽、IP 槽位被占、手工暂停或黑名单生效 | VLESS 先查 `vless_audit.sh`，SOCKS5 先查 `socks5 list`，不要先清零 |
 | 查询不到历史访问记录 | 该节点是否确实记录过访问日志，是否已被轮替清理 | 无记录不能证明无人使用；查询命令不能补回旧日志 |
@@ -974,7 +976,7 @@ socks5 del 41004                    # 删除本机端口 41004 对应的 SOCKS5 
 | `nat.sh` | NAT 出口机 | 管理一个或多个 VPS 共用的 NAT 出口 |
 | `wg-reconcile.py` / `jieshu-wg` | NAT 出口机、VLESS VPS | 接管 WireGuard 接口、在线管理 Peer、定期恢复及状态查询 |
 | `traffic.py` | VLESS VPS | 可选：每日流量统计 |
-| `portbw-install.sh`、`portbw.py` | 实际需要限速的服务器 | 可选：按本机端口限速 |
+| `portbw-install.sh`、`portbw.py`、`portbw-tbf.service` | 实际需要限速的服务器 | 按本机端口限速 |
 | `socks5-install.sh`、`socks5.py`、`socks5-traffic.py`、`socks5-audit.py` | 独立 SOCKS5 主机 | 可选：SOCKS5 账号、流量与访问审计 |
 
 `tests/` 和 `.github/workflows/` 用于测试及持续集成，无需复制到业务服务器。
@@ -1289,84 +1291,36 @@ curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/traffic
 <a id="portbw-install"></a>
 
 <details>
-<summary>6.4 portbw：完整首次安装、受管理版本升级与旧版本迁移</summary>
+<summary>6.4 portbw：首次安装</summary>
 
-### 安装 / 更新 portbw（需要同时下载两个文件）
+在需要限速的服务器以 root 执行。以下流程面向全新 Debian/Ubuntu + systemd 环境。
 
-**运行位置：需要限速的服务器。首次安装和升级分开操作。**
-
-1. 仅限没有旧 portbw 的新安装环境，先安装依赖（修改系统）：
+1. 安装依赖。
 
 ```bash
-apt-get update && apt-get install -y curl ca-certificates python3 iproute2 nftables util-linux coreutils procps
+apt-get update && apt-get install -y curl ca-certificates python3 iproute2 coreutils util-linux
 ```
 
-依赖安装成功后，下载两个配套文件；以下命令仅下载，不安装、不创建限速策略：
+2. 下载三个配套文件。
 
 ```bash
-curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/portbw-install.sh' -o /root/portbw-install.sh && curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/portbw.py' -o /root/portbw.py
+REF=main; BASE="https://raw.githubusercontent.com/liucong552-art/jieshu/$REF"; curl -fsSL "$BASE/portbw-install.sh" -o /root/portbw-install.sh && curl -fsSL "$BASE/portbw.py" -o /root/portbw.py && curl -fsSL "$BASE/portbw-tbf.service" -o /root/portbw-tbf.service
 ```
 
-两次下载均成功后再继续。已有 portbw 的主机应看下面的升级说明，不要执行新安装流程。
-
-2. 预检环境和配套源码（不安装 portbw）：
+3. 先校验，再安装。
 
 ```bash
-bash /root/portbw-install.sh check
+bash /root/portbw-install.sh check && bash /root/portbw-install.sh install
 ```
 
-**只在出现 `CHECK PASS` 后继续。** 若提示已有安装，不要删旧文件来强行通过，改看下面的升级 / 迁移说明。
+出现 `INSTALL PASS` 后，可以按[端口限速示例](#portbw)配置策略。首次安装的策略列表为空。默认出口无法唯一确定时，用 `ip route show default` 或 `ip -6 route show default` 查看，再给 `check` 和 `install` 各加 `--iface 网卡名`。
 
-3. 执行实际安装（修改系统）：
-
-```bash
-bash /root/portbw-install.sh install
-```
-
-应出现 `INSTALL PASS` 和 `VERIFY PASS`；仅下载文件、语法检查或运行 `check` 都不会完成安装。首次安装不会自动创建端口限速策略。
-
-4. 核对安装结果：
+4. 核对服务和端口策略。
 
 ```bash
-command -v portbw
 bash /root/portbw-install.sh verify
-systemctl is-active portbw-watch.service
 portbw report
-portbw audit
 ```
-
-命令路径应为 `/usr/local/sbin/portbw`，Watchdog 通常为 `active`；尚未设置端口时列表为空属于正常情况。核对通过后，选择后面的静态设置或自动设置。
-
-如预检要求指定物理网卡，先用 `ip -4 route get 1.1.1.1` 查看，再在 `check` 和 `install` 后分别加 `--iface eth0`，把 `eth0` 换成实际物理网卡名；不要根据示例猜网卡。
-
-<details>
-<summary>已有受管理版本：升级方法</summary>
-
-**升级已由本系列通用安装器管理的已知 v1/v2/候选版：** 先按上方两条下载命令重新下载同一版安装器和源码，先记录当前的 `portbw report` 与 `portbw audit`，保存可恢复的 VPS 快照，再在维护窗口执行（不要重新执行首次安装 `install`）：
-
-下面三步用 `&&` 串联，前一步失败时不会继续下一步；预检失败时先处理原因，不能跳过：
-
-```bash
-bash /root/portbw-install.sh preflight-upgrade && bash /root/portbw-install.sh upgrade && bash /root/portbw-install.sh verify
-```
-
-全部成功后核对：
-
-```bash
-portbw report
-portbw audit
-```
-
-首次安装的 `check` 要求干净环境，已有受管理安装要用 **`preflight-upgrade`**。升级工具只接受有 `/var/lib/portbw-resident-release/current.env` 管理记录，且已安装源码 SHA 与记录一致的受支持旧版；未知来源的旧版即使已有端口配置也**不允许直接覆盖或伪造管理记录**。安装器会持久保存备份，但不能取代 VPS 快照。不要执行 `nft flush ruleset`、`tc qdisc del ... root`，不要停止其他业务的 nft/tc 系统规则。
-
-</details>
-
-<details>
-<summary>其他旧仓库 / 无管理记录版本：迁移说明</summary>
-
-**其他旧仓库/无管理记录版本的迁移（不能直接 `install`/`upgrade`）：** 特别是 `zuizhongheji` 等独立旧版及使用旧 tc flower 槽位的机器，先记录每个端口的**基础上/下行、降速上/下行、触发百分比、持续秒数、滚动保护、冷却**，执行 `portbw report` 与 `portbw audit` 并制作 VPS 快照。只可在维护窗口按照确切旧版校验过的迁移工具或逐端口安全删除方法移除旧限速，再安装此通用版并重新添加规则；在删除到重建期间可能暂时失去限速保护。不要把普通安装器用于未知来源旧版本，更不要手动清空整个 nftables ruleset、网卡 root qdisc 或其他业务规则。
-
-</details>
 
 </details>
 
@@ -1523,24 +1477,11 @@ rm -- /usr/local/sbin/vless-abuse
 | VLESS 参数及 Xray 配置 | `/etc/default/vless-reality`、`/usr/local/etc/xray/` | 含域名及私钥等敏感配置 |
 | VLESS 节点、配额和每日统计 | `/var/lib/vless-reality/` | 含节点凭据、到期时间和计量状态 |
 | WireGuard | `/etc/wireguard/` | 两台机器分别备份；含私钥 |
-| portbw 配置、策略、安装记录 | `/etc/portbw/`、`/var/lib/portbw/`、`/var/lib/portbw-resident-release/` | 与已安装程序版本和内核规则一起核对 |
+| portbw 策略与网卡设置 | `/var/lib/portbw-tbf/policies.json` | 配合安装版本和内核规则核对 |
 | SOCKS5 配置和账号状态 | `/etc/socks5-manager/`、`/var/lib/socks5-manager/` | 使用默认路径时适用，含账号密码 |
 | 手工黑名单持久文件 | `/etc/jsh-cidrban.nft`、`/etc/systemd/system/jsh-cidrban.service` | 仅在安装过相应黑名单功能时存在 |
 
 该表用于定位，不是完整恢复脚本；系统服务、程序文件和运行时规则也有依赖，不能只把某一个 `.env` 文件复制回来就当成恢复成功。快照回退会回到旧状态，可能丢失快照之后的节点、配置和流量记录；恢复后需重新检查配额和客户端连接。
-
-<details>
-<summary>受管理 portbw 的专用回滚命令（只适用于安装器识别的备份）</summary>
-
-在维护窗口、确认当前发行版和管理记录匹配且备份有效后，才使用：
-
-```bash
-bash /root/portbw-install.sh rollback
-```
-
-安装器会拒绝未知来源、版本不匹配或备份无效等情况。首次安装后已有策略也可能拒绝回滚；不要删管理记录来绕过。出现 `ROLLBACK PASS` 后，仍要检查旧服务状态、`portbw report`、`portbw audit` 及实际连接。此命令不是 VLESS / SOCKS5 的通用回滚工具。
-
-</details>
 
 SOCKS5 日志迁移后的回退不应依靠重新运行旧安装器覆盖；需要时使用已验证的整机快照恢复方法。VLESS / WG-NAT 也没有在本手册提供一条适用于所有版本的通用降级命令。
 
@@ -1566,12 +1507,11 @@ SOCKS5 日志迁移后的回退不应依靠重新运行旧安装器覆盖；需�
 </details>
 
 <details>
-<summary>通用 portbw（2026-10-18）</summary>
+<summary>portbw TBF</summary>
 
-- 适用于 Debian/Ubuntu + systemd，不限 Helan；`portbw-install.sh` 与 `portbw.py` 是正式配套文件，从本仓库同一次下载取得配套文件后，**必须继续执行 `check` 和 `install` 才真正安装。** 仅下载、`bash -n` 或 `check` 不会创建 `portbw` 命令。
-- 常驻 Watchdog 取代旧版每秒启动的 timer，双向独立自动触发；修复 TCP 上/下行 policer burst 过小导致的实际吞吐下降，并改进 100% 阈值附近的持续负载判定。**触发阈值仍为用户设置的 100%，85% 只用于判断样本持续性，不是把触发阈值降低到 85%。**
-- 曾在 2 vCPU、13 端口的 `vm-172` 上测得 Watchdog 五分钟单核 CPU 由旧版至少 14.916% 降至新版 4.306%；实际效果与端口、流量及服务器环境有关。相同源码也在 Helan 验证了下载/上传触发及恢复。此版**不会自动给任何端口创建限速策略**。
-- `check` 和 `verify` 为只读诊断；`install`、`upgrade`、`rollback` 会修改系统，请先做 VPS 快照。仅支持受本系列安装器管理、记录和源码 SHA 一致的旧版原地升级；从其他仓库安装的旧版请按[portbw 迁移说明](#portbw-install)操作。所有命令**直接通过单词执行，不询问 1/2/3/4 数字选项**。
+- Linux TBF 队列按本机端口整形。静态限速与自动限速共用同一套队列，上传、下载分别控制。
+- 自动降速从 TBF 采样。100% 阈值按一个窗口内的平均速率和排队压力判断，可容纳短时跌速。常驻服务通过 journald 记录降速与恢复。
+- 安装步骤见 [portbw 首次安装](#portbw-install)。
 
 </details>
 
