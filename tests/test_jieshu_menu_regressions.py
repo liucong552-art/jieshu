@@ -1,0 +1,55 @@
+import os
+from pathlib import Path
+import runpy
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+
+MENU = runpy.run_path(str(Path(__file__).resolve().parents[1] / "jieshu-menu.py"))
+
+
+class MenuTests(unittest.TestCase):
+    def test_batch_respects_protected_ssh_port(self):
+        api = SimpleNamespace(Failure=ValueError, confirm=Mock())
+        rows = [("WG-NAT · bench · 59350", {"port": "59350", "instance": "a"*32})]
+        owned = Mock()
+        with patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 42000 192.0.2.2 59350"}), \
+                patch.dict(MENU["batch_limit"].__globals__, {
+                    "choose": lambda *_: "wg", "node_rows": lambda *_: rows, "owned_command": owned,
+                }):
+            with self.assertRaisesRegex(ValueError, "受保护端口"):
+                MENU["batch_limit"](None, api)
+        api.confirm.assert_not_called()
+        owned.assert_not_called()
+
+    def test_batch_only_applies_to_wg_with_captured_identity(self):
+        api = SimpleNamespace(Failure=ValueError, confirm=Mock(return_value=True))
+        owned = Mock()
+        options = Mock(return_value={"after": "60s", "up": "40"})
+        rows = [("WG-NAT · bench · 40000", {"port": "40000", "instance": "a"*32}),
+                ("VLESS · direct · 40001", {"port": "40001", "instance": "b"*32})]
+        with patch.dict(MENU["batch_limit"].__globals__, {
+            "choose": lambda *_: "wg", "node_rows": lambda *_: rows,
+            "owned_command": owned, "auto_limit_options": options,
+        }):
+            MENU["batch_limit"](None, api)
+        options.assert_called_once_with(api, after="60s")
+        owned.assert_called_once_with(api, "40000", "portbw", "auto", "set", "40000",
+                                       "--after", "60s", "--up", "40", owner="a"*32)
+
+    def test_selected_node_rule_removals_are_scoped(self):
+        api = SimpleNamespace(confirm=Mock(return_value=True), run=Mock())
+        app = SimpleNamespace(source=Path("/release"), script=Mock())
+        owned = Mock()
+        with patch.dict(MENU["firewall"].__globals__, {
+            "choose": lambda *_: "white-del", "owned_command": owned,
+        }):
+            MENU["firewall"](app, api, "40000", owner="a"*32)
+        owned.assert_called_once_with(api, "40000", "bash", app.source / "jieshu-admin.sh",
+                                       "white-del", env={"PORT": "40000", "P": "40000"}, owner="a"*32)
+        app.script.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
