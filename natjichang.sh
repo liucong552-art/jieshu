@@ -96,6 +96,9 @@ HANDSHAKE_MAX="${HANDSHAKE_MAX:-180}"
 [[ -n "$WG_IF" && "$MARK" =~ ^[0-9]+$ && "$TABLE_ID" =~ ^[0-9]+$ && "$RULE_PRIORITY" =~ ^[0-9]+$ ]] \
   || vr_die "NAT meta 缺少策略路由参数"
 [[ "$HANDSHAKE_MAX" =~ ^[0-9]+$ ]] && (( HANDSHAKE_MAX >= 1 && HANDSHAKE_MAX <= 86400 )) || vr_die "HANDSHAKE_MAX 非法"
+if [[ -f "/etc/wireguard/${WG_IF}.jieshu/state.json" ]]; then
+  exec /usr/local/sbin/jieshu-wg ready "$WG_IF" "$MARK" "$TABLE_ID" "$RULE_PRIORITY" "$HANDSHAKE_MAX"
+fi
 systemctl is-active --quiet "wg-quick@${WG_IF}.service" || vr_die "wg-quick@${WG_IF} 未运行"
 [[ -x /usr/local/sbin/wg_nat_guard.sh ]] || vr_die "缺少 wg_nat_guard.sh"
 /usr/local/sbin/wg_nat_guard.sh "$WG_IF"
@@ -103,7 +106,8 @@ ROUTE_RESULT="$(ip route get 1.1.1.1 mark "$MARK" 2>/dev/null || true)"
 grep -qE "\bdev ${WG_IF}\b" <<<"$ROUTE_RESULT" \
   || vr_die "marked route 未走 ${WG_IF}"
 HS="$(wg show "$WG_IF" latest-handshakes 2>/dev/null | awk 'NF>=2{print $2}' | sort -nr | head -n1 || true)"
-[[ "$HS" =~ ^[0-9]+$ ]] && (( HS > 0 && $(date +%s) - HS <= HANDSHAKE_MAX )) \
+NOW="$(date +%s)"
+[[ "$HS" =~ ^[0-9]+$ ]] && (( HS > 0 && NOW >= HS && NOW - HS <= HANDSHAKE_MAX )) \
   || vr_die "WireGuard 握手不存在或已超过 ${HANDSHAKE_MAX}s"
 NAT_PREFLIGHT
 

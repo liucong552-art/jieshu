@@ -702,6 +702,7 @@ def ready(interface, args):
     gateway = state["peers"].get("gateway")
     if not gateway or not interface.device():
         raise ConfigError("VPS WireGuard gateway or device missing")
+    run("systemctl", "is-active", "--quiet", interface.unit)
     interface.verify_owner(state)
     cfg = settings(interface)
     if any(int(cfg[field]) != value for field, value in (
@@ -715,6 +716,7 @@ def ready(interface, args):
     route = output("ip", "-4", "route", "get", "1.1.1.1", "mark", str(args.mark)).split()
     if "dev" not in route or route[route.index("dev") + 1] != interface.name:
         raise ConfigError("marked IPv4 route does not use WireGuard")
+    run("/usr/local/sbin/wg_nat_guard.sh", "--check", interface.name, timeout=15)
 
 
 def status(interface):

@@ -5415,6 +5415,23 @@ wd_protection_healthy() {
   fi
 }
 
+declare -A WD_TUNNEL_HEALTH=()
+wd_managed_tunnel_healthy() {
+  local wg_if="$1" mark="$2" table="$3" priority="$4" max_age="$5" tunnel
+  [[ "$wg_if" =~ ^[A-Za-z0-9_.-]{1,15}$ && "$wg_if" != "." && "$wg_if" != ".." &&
+     "$mark" =~ ^[0-9]+$ && "$table" =~ ^[0-9]+$ && "$priority" =~ ^[0-9]+$ &&
+     "$max_age" =~ ^[0-9]+$ ]] || return 1
+  tunnel="${wg_if}:${mark}:${table}:${priority}:${max_age}"
+  if [[ ! -v 'WD_TUNNEL_HEALTH[$tunnel]' ]]; then
+    if timeout 18 /usr/local/sbin/jieshu-wg ready "$wg_if" "$mark" "$table" "$priority" "$max_age"; then
+      WD_TUNNEL_HEALTH[$tunnel]=1
+    else
+      WD_TUNNEL_HEALTH[$tunnel]=0
+    fi
+  fi
+  [[ "${WD_TUNNEL_HEALTH[$tunnel]}" == 1 ]]
+}
+
 wd_node_healthy() {
   local tag="$1" port="$2" meta="$3" landing="$4"
   local wg_if mark handshake_max hs route_result
@@ -5428,6 +5445,12 @@ wd_node_healthy() {
     handshake_max="${VR_META[HANDSHAKE_MAX]:-}"
     handshake_max="${handshake_max:-180}"
     [[ -n "$wg_if" && "$mark" =~ ^[0-9]+$ && "$handshake_max" =~ ^[0-9]+$ ]] || return 1
+    if [[ "$wg_if" =~ ^[A-Za-z0-9_.-]{1,15}$ &&
+          -f "/etc/wireguard/${wg_if}.jieshu/state.json" ]]; then
+      wd_managed_tunnel_healthy "$wg_if" "$mark" "${VR_META[TABLE_ID]:-}" \
+        "${VR_META[RULE_PRIORITY]:-}" "$handshake_max"
+      return
+    fi
     systemctl is-active --quiet "wg-quick@${wg_if}.service" || return 1
     route_result="$(ip route get 1.1.1.1 mark "$mark" 2>/dev/null || true)"
     grep -qE "\bdev ${wg_if}\b" <<<"$route_result" || return 1
@@ -5567,6 +5590,25 @@ for meta in "$VR_TEMP_STATE_DIR"/*.env; do
   fi
 
   landing="$(vr_meta_get "$meta" LANDING 2>/dev/null || true)"
+  wg_if="${VR_META[WG_IF]:-}"
+  if [[ "$landing" == "nat" && "$wg_if" =~ ^[A-Za-z0-9_.-]{1,15}$ &&
+        -f "/etc/wireguard/${wg_if}.jieshu/state.json" ]] &&
+    ! wd_managed_tunnel_healthy "$wg_if" "${VR_META[MARK]:-}" "${VR_META[TABLE_ID]:-}" \
+      "${VR_META[RULE_PRIORITY]:-}" "${VR_META[HANDSHAKE_MAX]:-180}"; then
+    # All nodes using this tuple would fail the same start gate. Preserve the
+    # per-node failure, grace and cleanup policy without repeatedly starting Xray.
+    if systemctl is-active --quiet "${tag}.service"; then
+      if [[ -n "$pq_limit" ]]; then
+        vr_pq_lock
+        vr_pq_save_one "$(vr_quota_meta_file "$port")" >/dev/null 2>&1 || true
+        vr_pq_unlock
+      fi
+      wd_batch_invalidate
+      stop_temp_listener_failclosed "$tag" || true
+    fi
+    wd_record_failed_recovery "$meta" "$tag" "shared_tunnel_unavailable"
+    continue
+  fi
   if wd_node_healthy "$tag" "$port" "$meta" "$landing"; then
     # Stale grace markers must also be cleared, even if failures was reset.
     if [[ "$(vr_meta_get "$meta" WATCHDOG_FAILURES 2>/dev/null || true)" != "0" \
