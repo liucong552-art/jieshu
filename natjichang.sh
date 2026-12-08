@@ -444,6 +444,7 @@ while (( ATTEMPT < MAX_START_RETRIES )); do
   blocked_ports="$(/usr/local/lib/jieshu-portstate.py blocked)" || vr_die "无法核对端口状态"
   if [[ "$PORT_START" == "$PORT_END" ]]; then
     /usr/local/lib/jieshu-portstate.py check "$PORT_START" || vr_die "指定端口无法使用"
+    blocked_ports="$(printf '%s\n' "$blocked_ports" | awk -v p="$PORT_START" '$0 != p')"
   fi
   mapfile -t USED_PORTS < <(collect_used_ports | awk '/^[0-9]+$/ {print}' | sort -n -u)
   declare -A USED=()

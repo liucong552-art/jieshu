@@ -1595,6 +1595,7 @@ ip link show dev "$WG_IF" >/dev/null 2>&1 \
 if [[ -f "/etc/wireguard/${WG_IF}.jieshu/state.json" ]]; then
   /usr/local/sbin/jieshu-wg ready "$WG_IF" "$MARK_DEC" "$TABLE_ID" "$RULE_PRIORITY" "$HANDSHAKE_MAX"
 else
+[[ "${1:-}" != "--read-only" ]] || fail "没有可验证的托管防泄漏状态，已跳过出口探测"
 # Healthcheck is also the preflight used by the NAT-node creator.  Repair the
 # owned route/firewall state before testing it, so a recently flushed ruleset
 # does not cause a false deployment failure while waiting for the next timer.

@@ -651,7 +651,11 @@ def proxy_config(n,s,*,access_log=True):
         # 3proxy writes to stdout; systemd journal owns access history.
         # %t epoch | marker | error | client IP/port | hostname | target IP/port | bytes
         # '- +_' sanitizes user-supplied spaces as recommended by 3proxy docs.
-        lines.extend(['log', 'logformat "- +_G%t S5AUDIT %E %C %c %n %R %r %I %O"'])
+        label = n.get("instance") if n.get("instance_audit") else None
+        if label and not re.fullmatch(r"[0-9a-f]{32}",label):
+            raise Fail("访问日志实例标识无效")
+        suffix = f" I={label}" if label else ""
+        lines.extend(["log", f'logformat "- +_G%t S5AUDIT %E %C %c %n %R %r %I %O{suffix}"'])
     # Restrict both requested private addresses and hostnames that resolve to private IPs.
     lines.append(f'deny {u} * {",".join(BLOCKED)} * CONNECT')
     # SMTP abuse mitigation.
@@ -1097,7 +1101,7 @@ def make_node(args,excluded=None,blocked=None):
     else:pub=port
     passwd=secrets.token_urlsafe(24).replace('-','A').replace('_','B')
     q=({'original':limit,'saved':0,'reset_at':quota_deadline(epoch, epoch+sec, now=epoch)} if limit else None)
-    n={'id':tag,'instance':secrets.token_hex(16),'port':port,'public_port':pub,
+    n={'id':tag,'instance':secrets.token_hex(16),'instance_audit':True,'port':port,'public_port':pub,
        'public_host':args.host or s['host'],'username':'u'+secrets.token_hex(8),
        'password':passwd,'created':epoch,'expires':epoch+sec,'seconds':sec,
        'ip_limit':num(args.ip_limit,'IP_LIMIT',0,65535),
@@ -1143,7 +1147,11 @@ def do_add(args):
             helper = runpy.run_path("/usr/local/lib/jieshu-portstate.py")
             try:
                 with helper["locked"]():
-                    n=make_node(args,failed,helper["inspect_ports"]())
+                    blocked = helper["inspect_ports"]()
+                    if (args.port is not None and os.getenv("JIESHU_KEEP_PORT_RULES") == "1"
+                            and helper["eligible_to_keep"](args.port, blocked.get(args.port, ()))):
+                        blocked.pop(args.port, None)
+                    n=make_node(args,failed,blocked)
                     atomic_json(nodefile(n['id']),n)
             except helper["PortError"] as error:
                 raise Fail(str(error)) from error
@@ -1286,8 +1294,13 @@ def socks_handshake(n):
 def do_del(n, *, stop_post=False):
     # Must run with manager lock, EXCEPT stop-post which can no-op if busy.
     if n["phase"] != "deleting":
-        n["phase"] = "deleting"
-        atomic_json(nodefile(n["id"]), n)
+        helper = runpy.run_path("/usr/local/lib/jieshu-portstate.py")
+        try:
+            with helper["locked"]():
+                n["phase"] = "deleting"
+                atomic_json(nodefile(n["id"]), n)
+        except helper["PortError"] as error:
+            raise Fail(str(error)) from error
     if not stop_post:
         systemctl('stop',service(n),required=False,timeout=25)
     if systemctl('is-active','--quiet',service(n),required=False) is not None:

@@ -38,11 +38,11 @@ if [[ "$ACTION" != deps ]];then
     SRC_DIR="$FETCH_DIR"
     echo "[socks5] 从 jieshu/$S5_SOURCE_REF 下载三个 SOCKS5 模块..."
   fi
-  expected_core="d9fed9edeb702779f2270d5e249ccaf202d37457b53dd2065130bde3b9cc04ad"
+  expected_core="140274dce19610e18bc9e6fd888b624c4bcf8fe2dee8493406345153b224c4b7"
   expected_traffic="134bcd2a2ee8947bcad3bad09c6f0d50ea5474249701758c514a2294274deb23"
-  expected_audit="3c6e1bb357959e12d04c9adf2ba0a99f51ca349c4b812f8b6981259843acf7c8"
+  expected_audit="e0f288c77c6354319226cbbd2435e093b3f323b16636b50eb8cec26bee8bccb0"
   actual_audit="$(sha256sum "$SRC_DIR/socks5-audit.py" | awk '{print $1}')"
-  printf '%s  %s\n' "397d3dff362813b3bd2a56ce994d7cad2a12b242c54f89f5f86d08b875bea329" "$SRC_DIR/jieshu-portstate.py" | sha256sum -c --status || { echo '端口管理工具 SHA256 不匹配' >&2; exit 1; }
+  printf '%s  %s\n' "5d1c431a59a01db50786c0dfbcb3c395fc5de90c7e3c8ccbf64bdffe4a82d6de" "$SRC_DIR/jieshu-portstate.py" | sha256sum -c --status || { echo '端口管理工具 SHA256 不匹配' >&2; exit 1; }
   actual_core="$(sha256sum "$SRC_DIR/socks5.py" | awk '{print $1}')"
   actual_traffic="$(sha256sum "$SRC_DIR/socks5-traffic.py" | awk '{print $1}')"
   [[ "$actual_audit" == "$expected_audit" ]] || { echo 'socks5-audit.py SHA256 不匹配；停止安装' >&2;exit 1; }

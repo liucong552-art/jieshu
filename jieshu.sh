@@ -35,7 +35,7 @@ import tarfile
 from pathlib import Path
 
 stage, target = map(Path, sys.argv[1:])
-files = set("""jieshu.sh jieshu.py jieshu-menu.py jieshu-admin.sh vless-abuse.py
+files = set("""jieshu.sh jieshu.py jieshu-menu.py jieshu-views.py jieshu-history.py jieshu-admin.sh vless-abuse.py
 jieshu-portstate.py vless.sh vpswg.sh nat.sh natjichang.sh wg-reconcile.py traffic.py socks5-install.sh
 socks5.py socks5-traffic.py socks5-audit.py portbw.py portbw-install.sh portbw-tbf.service""".split())
 prepared = stage / "prepared"

@@ -162,7 +162,7 @@ need_basic_tools
 install_defaults
 
 PORT_TOOL=/usr/local/lib/jieshu-portstate.py
-PORT_TOOL_HASH="397d3dff362813b3bd2a56ce994d7cad2a12b242c54f89f5f86d08b875bea329"
+PORT_TOOL_HASH="5d1c431a59a01db50786c0dfbcb3c395fc5de90c7e3c8ccbf64bdffe4a82d6de"
 if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$PORT_TOOL" | sha256sum -c --status; then
   source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   install -d -m 0755 /usr/local/lib
@@ -4716,7 +4716,10 @@ if [[ "$FORCE" != "1" && -f "$META" ]]; then
 fi
 
 if [[ -f "$META" && "$(vr_meta_get "$META" DELETE_PENDING)" != 1 ]]; then
-  vr_meta_commit_fields "$META" DELETE_PENDING=1 || exit 1
+  (
+    flock -w 10 6 || exit 1
+    vr_meta_commit_fields "$META" DELETE_PENDING=1
+  ) 6>/run/lock/jieshu-ports.lock || exit 1
 fi
 
 if systemctl list-unit-files "$UNIT_NAME" >/dev/null 2>&1 || [[ -f "$UNIT_FILE" ]]; then
@@ -5033,6 +5036,7 @@ while (( ATTEMPT < MAX_START_RETRIES )); do
   blocked_ports="$(/usr/local/lib/jieshu-portstate.py blocked)" || vr_die "无法核对端口状态"
   if [[ "$PORT_START" == "$PORT_END" ]]; then
     /usr/local/lib/jieshu-portstate.py check "$PORT_START" || vr_die "指定端口无法使用"
+    blocked_ports="$(printf '%s\n' "$blocked_ports" | awk -v p="$PORT_START" '$0 != p')"
   fi
   mapfile -t USED_PORTS < <(collect_used_ports | awk '/^[0-9]+$/ {print}' | sort -n -u)
   declare -A USED=()

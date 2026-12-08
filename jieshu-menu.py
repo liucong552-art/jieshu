@@ -1,11 +1,13 @@
 """Chinese interactive frontend. All business mutations use the original component operations."""
 import ipaddress
+import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 
 
-def choose(title, rows):
+def choose(title, rows, *, port_entry=False):
     print(f"\n—— {title} ——")
     for number, (label, _) in enumerate(rows, 1):
         print(f"  {number}. {label}")
@@ -16,6 +18,8 @@ def choose(title, rows):
             return None
         if value.isascii() and value.isdecimal() and 1 <= int(value) <= len(rows):
             return rows[int(value) - 1][1]
+        if port_entry and re.fullmatch(r"[1-9][0-9]{0,4}", value) and int(value) <= 65535:
+            return ("port", value)
         print("请选择列表里的编号。")
 
 
@@ -117,7 +121,8 @@ def node_rows(api, which=None):
         for path in sorted(Path("/var/lib/socks5-manager/nodes").glob("*.json")):
             node = api.read(path)
             if node.get("port") and node.get("id") == path.stem:
-                item = {"kind": "socks5", "port": str(api.port(node["port"])), "id": path.stem, "main": False}
+                item = {"kind": "socks5", "port": str(api.port(node["port"])), "id": path.stem,
+                        "public": str(node["public_port"]), "main": False}
                 rows.append((f"SOCKS5 · {path.stem} · {item['port']}", item))
     return rows
 
@@ -161,8 +166,33 @@ def create_node(app, api):
                 spec["family"] = "6"
     else:
         spec = templates[value]
-    fixed = integer(api, "监听端口（留空自动分配）", 1, 65535, optional=True)
+    keep = False
+    while True:
+        fixed = integer(api, "监听端口（留空自动分配）", 1, 65535, optional=True)
+        if not fixed:
+            break
+        check = json.loads(api.run(POLICY, "inspect", fixed, capture=True))
+        if not check["reasons"]:
+            break
+        print(f"端口 {fixed} 现状："+"、".join(check["reasons"]))
+        choices = [("更换端口或重新选择", "retry"), ("查看并处理端口的防火墙规则", "firewall")]
+        if api.installed("portbw"):
+            choices.append(("查看并处理此端口限速", "limiter"))
+        if check["keep"]:
+            choices.insert(0, ("保留独立规则并继续", "keep"))
+        change = choose("端口有占用或残留", choices)
+        if change == "keep" and api.confirm(f"为新节点有意保留端口 {fixed} 的独立规则？"):
+            keep = True
+            break
+        if change == "firewall":
+            firewall(app, api, fixed, owned=False)
+        elif change == "limiter":
+            limiter(api, fixed, owned=False)
+        elif change is None:
+            return
     env = {"D": spec["duration"], "IP_LIMIT": spec["ip_limit"], "IP_STICKY_SECONDS": spec["sticky"]}
+    if keep:
+        env["JIESHU_KEEP_PORT_RULES"] = "1"
     if spec["quota"]:
         env["PQ_GIB"] = spec["quota"]
     if spec["kind"] == "socks5":
@@ -198,12 +228,17 @@ def owned_command(api, port, *args, env=None):
     api.run(POLICY, "manage", port, owner, *args, env=env)
 
 
-def firewall(app, api, selected_port=None):
+def firewall(app, api, selected_port=None, *, owned=True):
     rows = [("查看端口封禁", "pause-list"), ("查看来源黑名单", "black-list"),
             ("查看来源白名单", "white-list"), ("封禁端口", "pause"), ("恢复端口", "unpause"),
             ("加入黑名单", "black-add"), ("移出黑名单", "black-del"), ("清空端口黑名单", "black-clear"),
             ("添加或替换端口白名单", "white-set"), ("解除端口白名单", "white-del")]
+    if selected_port is None and api.installed("socks5"):
+        rows.append(("从 SOCKS5 成功访问历史创建白名单", "white-history"))
     operation = choose("防火墙限制", rows)
+    if operation == "white-history":
+        runpy.run_path(str(app.source / "jieshu-history.py"))["menu"](app, api, integer)
+        return
     if not operation:
         return
     if operation.endswith("-list"):
@@ -228,16 +263,16 @@ def firewall(app, api, selected_port=None):
                    IPS6=" ".join(str(ipaddress.IPv6Address(item)) for item in v6))
     action_label = dict((action, label) for label, action in rows)[operation]
     if api.confirm(f"{action_label}，目标本机端口 {p}，继续？"):
-        if selected_port and operation == "pause":
+        if owned and selected_port and operation == "pause":
             owner = api.run(POLICY, "identity", p, capture=True)
             api.run(POLICY, "pause", p, owner)
-        elif selected_port and operation in ("white-set", "black-add"):
+        elif owned and selected_port and operation in ("white-set", "black-add"):
             owned_command(api, p, "bash", app.source / "jieshu-admin.sh", operation, env=env)
         else:
             app.script("jieshu-admin.sh", operation, env=env)
 
 
-def limiter(api, selected_port=None):
+def limiter(api, selected_port=None, *, owned=True):
     action = choose("portbw", [("查看现有限速", "report"), ("查看最近日志", "logs"),
                                ("设置静态限速", "set"), ("添加自动限速", "auto"),
                                ("关闭自动限速", "off"), ("取消此端口限速", "del")])
@@ -256,7 +291,7 @@ def limiter(api, selected_port=None):
         else:
             args = ["portbw", "auto", "set", p, "--up", "40", "--down", "40", "--trigger", "100",
                     "--after", "45s", "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s"]
-        if selected_port:
+        if selected_port and owned:
             owned_command(api, p, *args)
         else:
             api.run(*args)
@@ -264,19 +299,37 @@ def limiter(api, selected_port=None):
         api.run(*(["portbw", "auto", "off", p] if action == "off" else ["portbw", "del", p]))
 
 
-def manage_node(app, api):
-    rows = node_rows(api)
-    if not rows:
-        print("当前没有可选节点。请先创建节点。")
-        return
-    node = choose("选择节点", rows)
-    if not node:
-        return
+def find_port(api, value, rows=None):
+    if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= 65535:
+        raise api.Failure("请输入 1 到 65535 的端口号")
+    port = str(int(value))
+    rows = node_rows(api) if rows is None else rows
+    candidates = [(label, n) for label,n in rows if port in (n["port"],n.get("public",n["port"]))]
+    if not candidates:
+        print(f"未找到端口 {port} 对应的节点")
+        return None
+    if len(candidates) == 1:
+        return candidates[0][1]
+    return choose("此端口匹配多个节点，请核对本机和公网端口",
+                  [(f"{label} · 公网 {n.get('public', n['port'])}", n) for label,n in candidates])
+
+
+def manage_node(app, api, node):
+    while node:
+        try:
+            if not node_action(app, api, node):
+                return
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"未完成：{error}")
+
+
+def node_action(app, api, node):
     p, name, socks = node["port"], node["id"], node["kind"] == "socks5"
     actions = [("查看详情", "show"), ("查看连接链接", "link"),
                ("设置总配额并清零", "quota"), ("取消配额", "quota-del"),
                ("查询 IP 限制或占位", "ips"), ("设置 IP 限制", "ip-set"),
-               ("取消 IP 限制", "ip-del"), ("防火墙限制", "firewall")]
+               ("取消 IP 限制", "ip-del"), ("实时 TCP 连接", "connections"),
+               ("防火墙限制", "firewall")]
     if api.installed("socks5-traffic" if socks else "vless-traffic"):
         actions.append(("每日流量", "traffic"))
     if socks or api.installed("vless-abuse"):
@@ -289,7 +342,11 @@ def manage_node(app, api):
         if not socks:
             actions.append(("重设总配额并保留周期", "quota-reset"))
     action = choose(f"管理 {name} · {p}", actions)
-    if action == "show":
+    if action is None:
+        return False
+    if action == "connections":
+        api.run("ss", "-Htn", "state", "established", f"( sport = :{p} )")
+    elif action == "show":
         api.run("socks5", "show", name) if socks else api.run(
             "vless_audit.sh", *(("--tag", name) if not node["main"] else ()))
     elif action == "link":
@@ -353,10 +410,43 @@ def manage_node(app, api):
                 api.run("socks5", "del", name)
             else:
                 api.run("vless_cleanup_one.sh", name, env={"FORCE": "1"})
+            return False
     elif action == "firewall":
-        firewall(app, api, p if not node['main'] else None)
+        firewall(app, api, p, owned=not node["main"])
     elif action == "limit":
-        limiter(api, p if not node['main'] else None)
+        limiter(api, p, owned=not node["main"])
+    return True
+
+
+def overview(api, app, views):
+    if not (api.installed("vless") or api.installed("socks5")):
+        return
+    sort = "port"
+    selected = "all"
+    while True:
+        _, items = views["snapshot"](api)
+        if selected == "soon":
+            items = [n for n in items if n["ttl"] is not None and 0 < n["ttl"] <= 7*86400]
+        elif selected == "quota":
+            items = [n for n in items if n["left"] == 0]
+        elif selected == "broken":
+            items = [n for n in items if n["status"] != "运行中" or n["wg"] not in ("正常", None)
+                     or n["pending"] or "异常" in n["limit"] or "未加载" in n["firewall"]]
+        items.sort(key=lambda n: (int(n["port"]),) if sort == "port" else
+                   ((n[sort] is None), n[sort] or 0, int(n["port"])))
+        views["render"](items)
+        if not items:
+            print("当前筛选无节点。")
+        value = input("输入端口管理，S 排序，F 筛选，0 返回: ").strip().lower()
+        if value in ("", "0"):
+            return
+        if value == "s":
+            sort = choose("排序", [("按端口", "port"), ("按有效期", "ttl"), ("按剩余流量", "left")]) or sort
+        elif value == "f":
+            selected = choose("筛选", [("全部", "all"), ("七天内到期", "soon"), ("配额耗尽", "quota"),
+                                     ("异常", "broken")]) or selected
+        else:
+            manage_node(app, api, find_port(api, value))
 
 
 def wg_manage(app, api):
@@ -368,15 +458,15 @@ def wg_manage(app, api):
     interface = interfaces[0][1] if len(interfaces) == 1 else choose("WG 接口", interfaces)
     if not interface:
         return
-    actions = [("接口与 Peer 状态", "status"), ("手动自愈", "reconcile"), ("日志", "logs"),
-               ("开启维护模式", "on"), ("关闭维护模式", "off"), ("查看本机公钥", "pub")]
+    actions = [("查看连接和接入服务器", "status"), ("立即尝试恢复", "reconcile"), ("查看故障日志", "logs"),
+               ("暂停自动恢复", "on"), ("恢复自动维护", "off"), ("查看本机公钥", "pub")]
     if interface == "wg-nat":
         actions.append(("握手、防泄漏与出网检查", "health"))
     else:
         actions.extend([("查看或控制 Peer 探测", "probe"), ("编辑已有 Peer", "edit"),
                         ("删除 Peer", "delete")])
     action = choose("WireGuard 管理", actions)
-    if action in ("status", "reconcile"):
+    if action == "status" or (action == "reconcile" and api.confirm("立即检查并尝试恢复此接口？")):
         api.run("jieshu-wg", action, interface)
     elif action == "logs":
         api.run("journalctl", "--no-pager", "-u", f"jieshu-wg-reconcile@{interface}.service", "-n", "80")
@@ -412,23 +502,28 @@ def wg_manage(app, api):
 
 
 def menu(app, api):
+    views = runpy.run_path(str(app.source / "jieshu-views.py"))
     while True:
         try:
-            options = [("安装或补装组件", "install"), ("状态与安装结果", "status"), ("安全更新", "update")]
-            if app.pending.exists():
-                options.extend([("续办或重新显示 WG 命令", "resume"), ("取消未完成计划", "cancel")])
+            options = []
             if api.installed("vless") or api.installed("socks5"):
-                options.extend([("创建节点与模板", "create"), ("选择节点管理", "manage"),
-                                ("节点总览与审计", "overview")])
-            if api.installed("vless") or api.installed("socks5") or api.installed("nat"):
-                options.append(("黑白名单与端口封禁", "firewall"))
+                options.extend([("全部节点", "overview"), ("按端口找节点", "manage"),
+                                ("创建节点与模板", "create"), ("查询所有节点流量重置时间", "reset-time")])
+            if api.installed("vless"):
+                options.append(("导出有效 VLESS 订阅", "export"))
             if api.installed("vless-traffic") or api.installed("socks5-traffic"):
                 options.append(("查看今日流量", "traffic"))
+            if api.installed("vless") or api.installed("socks5") or api.installed("nat"):
+                options.append(("黑白名单与端口封禁", "firewall"))
             if api.installed("portbw"):
-                options.append(("portbw 限速", "limit"))
+                options.append(("端口限速", "limit"))
+            options.append(("一键故障诊断", "doctor"))
             if api.installed("wg-vps") or api.installed("nat"):
-                options.append(("WireGuard 管理", "wg"))
-            action = choose("jieshu 中文管理", options)
+                options.append(("WG 出口管理", "wg"))
+            options.extend([("安装或补装组件", "install"), ("安全更新", "update")])
+            if app.pending.exists():
+                options.extend([("续办或重新显示 WG 命令", "resume"), ("取消未完成计划", "cancel")])
+            action = choose("jieshu 中文管理（也可直接输入端口）", options, port_entry=True)
             if action is None:
                 return
             if action == "install":
@@ -446,12 +541,22 @@ def menu(app, api):
             elif action == "create":
                 create_node(app, api)
             elif action == "manage":
-                manage_node(app, api)
+                value = field("本机或公网映射端口（留空返回）")
+                if value:
+                    manage_node(app, api, find_port(api, value))
+            elif isinstance(action, tuple) and action[0] == "port":
+                manage_node(app, api, find_port(api, action[1]))
             elif action == "overview":
-                if api.installed("vless"):
-                    api.run("vless_audit.sh")
-                if api.installed("socks5"):
-                    api.run("socks5", "list")
+                overview(api, app, views)
+            elif action == "reset-time":
+                views["reset_view"](api, choose)
+            elif action == "doctor":
+                views["diagnose"](app, api)
+            elif action == "export":
+                api.run("vless_temp_sub.sh")
+                print("订阅已保存至 /root/vless_temp_subscription.txt")
+                if api.confirm("在当前终端显示订阅及连接凭据？"):
+                    api.run("cat", "/root/vless_temp_subscription.txt")
             elif action == "traffic":
                 if api.installed("vless-traffic"):
                     api.run("vless_traffic")

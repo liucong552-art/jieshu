@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 LOCK = Path("/run/lock/jieshu-ports.lock")
 VLESS = Path("/var/lib/vless-reality")
@@ -63,13 +64,13 @@ def identity_at(port):
         n = env_record(path)
         if n.get("PORT") == str(port):
             targets.append(vless_owner(n["TAG"], n["CREATE_EPOCH"], n["UUID"]))
-            if n.get("DELETE_PENDING") == "1":
-                raise PortError("目标节点正在删除")
+            if n.get("DELETE_PENDING") == "1" or int(n["EXPIRE_EPOCH"]) <= int(time.time()):
+                raise PortError("目标节点已到期或正在删除")
     for path in (SOCKS / "nodes").glob("*.json"):
         n = json.loads(path.read_text(encoding="utf-8"))
         if n["port"] == port:
-            if n["phase"] != "active":
-                raise PortError("目标节点正在创建或删除")
+            if n["phase"] != "active" or n["expires"] <= int(time.time()):
+                raise PortError("目标节点已到期、正在创建或删除")
             targets.append(n["instance"])
     if len(targets) != 1:
         raise PortError("不能唯一确认端口对应的节点实例")
@@ -159,6 +160,26 @@ def inspect_ports():
             for value in re.findall(r"jshcidr:(\d+):|\bdport\s+([0-9]+)\b", contents):
                 add(next(part for part in value if part), path.name)
     return reasons
+
+
+def eligible_to_keep(port, reasons):
+    if not reasons:
+        return True
+    allowed = {"TBF 策略", "白名单持久化配置", "白名单开机恢复",
+               "jsh_cidrban", "jsh_ipban", "jsh-cidrban.nft", "jsh-ipban.nft",
+               f"s5wl_{port}", f"pause_vless_{port}"}
+    if not set(reasons) <= allowed:
+        return False
+    if any(marker(row) for rows in policy_owners(port).values() for row in rows):
+        return False
+    saved = WHITE / f"{port}.nft"
+    if saved.is_file() and "jieshu-node:" in saved.read_text(encoding="utf-8"):
+        return False
+    black = Path("/etc/jsh-cidrban.nft")
+    if black.is_file() and any(f"jshcidr:{port}:" in row and "jieshu-node:" in row
+                               for row in black.read_text(encoding="utf-8").splitlines()):
+        return False
+    return not (PAUSES / str(port)).exists() and not read_policies().get(str(port), {}).get("owner")
 
 
 def marker(obj):
@@ -269,6 +290,8 @@ def main():
     cmds.add_parser("blocked")
     one=cmds.add_parser("check")
     one.add_argument("port", type=int)
+    inspect = cmds.add_parser("inspect")
+    inspect.add_argument("port", type=int)
     who=cmds.add_parser("identity")
     who.add_argument("port", type=int)
     for action in ("pause", "restore-pause"):
@@ -287,9 +310,12 @@ def main():
     if args.action == "blocked":
         for port in sorted(inspect_ports()):
             print(port)
-    elif args.action == "check":
+    elif args.action in ("check", "inspect"):
         reasons=inspect_ports().get(args.port, ())
-        if reasons:
+        keep = eligible_to_keep(args.port, reasons)
+        if args.action == "inspect":
+            print(json.dumps(dict(reasons=sorted(reasons), keep=keep), ensure_ascii=False))
+        elif reasons and not (keep and os.environ.get("JIESHU_KEEP_PORT_RULES") == "1"):
             raise PortError(f"端口 {args.port} 有占用或独立规则：{'、'.join(sorted(reasons))}")
     elif args.action == "identity":
         print(identity_at(args.port))
@@ -307,6 +333,10 @@ def main():
                 if args.action == "manage":
                     if not args.command:
                         raise PortError("缺少管理命令")
+                    if os.environ.get("JIESHU_WHITE_NEW") == "1":
+                        lines = run("ss", "-Hltnp", f"sport = :{args.port}").stdout.splitlines()
+                        if not lines or any('"3proxy"' not in line or '"sshd"' in line for line in lines):
+                            raise PortError("无法确认此端口仅由 SOCKS5 监听，跳过")
                     env = dict(os.environ, JIESHU_RULE_OWNER=args.owner)
                     result = subprocess.run(args.command, env=env, timeout=35)
                     return result.returncode
