@@ -452,6 +452,106 @@ def tcp_connections(report, port):
         print(f"端口 {port} 当前没有已建立的 TCP 连接。")
 
 
+VLESS_DETAIL = dict(zip(
+    "NAME STATE PORT IPV LISN QUOTA LIMIT USED LEFT USE% TTL EXPBJ IPLM IPACT STKY".split(),
+    ("节点标识", "服务状态", "本机端口", "入站协议", "端口监听", "配额状态", "总配额",
+     "已用流量", "剩余流量", "使用比例", "剩余有效期", "到期（北京时间）",
+     "限制来源 IP 数", "当前占位数", "占位时长"),
+))
+DETAIL_VALUES = {
+    "active": "运行中", "inactive": "未运行", "failed": "失败", "missing": "缺失",
+    "reloading": "重载中", "activating": "启动中", "deactivating": "停止中",
+    "yes": "是", "no": "否", "none": "未设置", "stale": "状态异常", "exhausted": "已耗尽",
+    "pending": "待恢复", "blocked": "已阻断", "expired": "已到期", "permanent": "永久",
+    "N/A": "无法确认", "-": "—",
+}
+SOCKS_DETAIL = {
+    "id": "节点标识", "instance": "实例标识", "instance_audit": "实例审计",
+    "port": "本机端口", "public_port": "公网端口", "public_host": "公网地址",
+    "username": "用户名", "created": "创建（北京时间）", "expires": "到期（北京时间）",
+    "seconds": "配置有效期", "ip_limit": "限制来源 IP 数", "sticky": "占位时长",
+    "connections": "连接数限制", "maxconn": "最大连接数", "quota": "流量配额",
+    "pending": "配额待恢复", "pending_ip": "IP 限制待恢复", "phase": "节点阶段",
+    "protection_ready": "防护就绪", "ip_active": "当前占位数", "unit_active": "服务运行",
+    "original": "总配额", "saved": "已保存用量", "reset_at": "下次重置（北京时间）",
+    "live_used": "实时计数", "realtime_available": "实时计数可用", "remaining_estimate": "估算剩余",
+}
+
+
+def vless_detail(node, report):
+    # Keep the original audit as the source of truth. Its rows can span
+    # several terminal lines, even with COLUMNS large, because of column caps.
+    blocks = re.split(r"(?m)^[┣┗].*$", report)
+    header = [line[1:-1].strip().split("│") for line in blocks[0].splitlines() if line.startswith("┃")]
+    if len(header) != 1 or tuple(cell.strip() for cell in header[0]) != tuple(VLESS_DETAIL):
+        raise ValueError("unexpected audit headers")
+    target = "main/xray.service" if node["main"] else node["id"]
+    for block in blocks[1:]:
+        lines = [line[1:-1].split("│") for line in block.splitlines() if line.startswith("┃")]
+        if not lines or any(len(line) != len(VLESS_DETAIL) for line in lines):
+            continue
+        parts = [[cell.strip() for cell in column if cell.strip()] for column in zip(*lines)]
+        if "".join(parts[0]) != target:
+            continue
+        rows = [("节点类型", node.get("label", "VLESS"))]
+        for field, values in zip(VLESS_DETAIL, parts):
+            value = "".join(values)
+            if field == "QUOTA" and value == "active":
+                value = "已启用"
+            elif field == "IPV" and value in ("4", "6"):
+                value = "IPv" + value
+            elif field == "STKY" and value.isdigit():
+                value += "s"
+            elif field == "TTL" and (duration := re.fullmatch(r"(\d+)d(\d+)h(\d+)m(\d+)s", value)):
+                d, h, m, s = map(int, duration.groups())
+                value = f"{d}天{h}时{m}分{s}秒"
+            rows.append((VLESS_DETAIL[field], DETAIL_VALUES.get(value, value or "—")))
+        return rows
+    raise ValueError("selected audit row absent")
+
+
+def socks_detail(data):
+    if not isinstance(data, dict) or not data.get("id"):
+        raise ValueError("unexpected SOCKS5 detail")
+    rows = [("节点类型", "SOCKS5")]
+    for field, value in data.items():
+        fields = value.items() if field == "quota" and isinstance(value, dict) else [(field, value)]
+        for key, item in fields:
+            if item is None:
+                display = "不限量" if key == "quota" else "未知"
+            elif isinstance(item, bool):
+                display = "是" if item else "否"
+            elif type(item) is int and key in ("created", "expires", "reset_at"):
+                display = timestamp(item) if item else "未设置"
+            elif type(item) is int and key in ("seconds", "sticky"):
+                display = f"{item}s"
+            elif type(item) is int and key in ("original", "saved", "live_used", "remaining_estimate"):
+                display = f"{item:,} B"
+            elif key == "phase" and isinstance(item, str):
+                display = {"active": "已启用", "creating": "创建中", "deleting": "清理中"}.get(item, item)
+            else:
+                display = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+            rows.append((SOCKS_DETAIL.get(key, key), display))
+    return rows
+
+
+def node_detail(node, result):
+    socks = node["kind"] == "socks5"
+    try:
+        rows = socks_detail(json.loads(result.stdout)) if socks else vless_detail(node, result.stdout)
+    except ValueError:
+        print("无法提取所选节点的详情，以下为原始查询结果。")
+        if result.stdout.strip():
+            print(result.stdout.rstrip())
+    else:
+        render_table(("项目", "详情"), rows)
+    if result.stderr.strip():
+        print(result.stderr.rstrip(), file=sys.stderr)
+    if result.returncode:
+        scope = "VLESS 全量审计" if not socks and node["main"] else "节点查询或审计"
+        print(f"{scope}发现异常或未完成（退出码 {result.returncode}）。")
+
+
 def render(nodes):
     rows, compact = [], []
     wg_notes = []
@@ -507,11 +607,7 @@ def render(nodes):
         print(note)
 
 
-def reset_view(api, choose, select_port):
-    sort = choose("重置时间查询", [("按端口", "port"), ("按最近重置时间", "reset"),
-                                  ("只看指定端口", "selected")])
-    if not sort:
-        return
+def reset_view(api, sort, select_port):
     port = select_port() if sort == "selected" else None
     if sort == "selected" and not port:
         return

@@ -13,6 +13,23 @@ MENU = runpy.run_path(str(Path(__file__).resolve().parents[1] / "jieshu-menu.py"
 
 
 class MenuTests(unittest.TestCase):
+    def test_action_failure_stays_in_submenu_and_zero_returns_to_parent(self):
+        api = SimpleNamespace(Failure=ValueError)
+        handle = Mock(side_effect=[ValueError("测试失败"), None])
+        with patch("builtins.input", side_effect=["1", "1", "0"]) as menu_input:
+            MENU["submenu"](api, "测试子菜单", [("查看结果", "view")], handle)
+        self.assertEqual(menu_input.call_count, 3)
+        self.assertEqual(handle.call_args_list, [call("view"), call("view")])
+
+    def test_install_component_back_returns_to_presets(self):
+        api = SimpleNamespace(Failure=ValueError,
+                              COMPONENTS={name: (name,) for name in ("vless-traffic", "vless-abuse", "portbw")})
+        app = SimpleNamespace(start=Mock())
+        with patch("builtins.input", side_effect=["1", "0", "0"]) as menu_input:
+            MENU["installation"](app, api)
+        self.assertEqual(menu_input.call_count, 3)
+        app.start.assert_not_called()
+
     def test_wg_delete_shows_target_and_requires_confirmation_then_stays_in_menu(self):
         peer = {"name": "lab-offline", "key": "lab-pub", "allowed": "10.66.66.3/32"}
         state = {"interface": "wg-exit", "peers": [peer]}
@@ -38,10 +55,10 @@ class MenuTests(unittest.TestCase):
         owned = Mock()
         with patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 42000 192.0.2.2 59350"}), \
                 patch.dict(MENU["batch_limit"].__globals__, {
-                    "choose": lambda *_: "wg", "node_rows": lambda *_: rows, "owned_command": owned,
+                    "node_rows": lambda *_: rows, "owned_command": owned,
                 }):
             with self.assertRaisesRegex(ValueError, "受保护端口"):
-                MENU["batch_limit"](None, api)
+                MENU["batch_limit_action"](None, api, "wg")
         api.confirm.assert_not_called()
         owned.assert_not_called()
 
@@ -52,7 +69,7 @@ class MenuTests(unittest.TestCase):
         rows = [("WG-NAT · bench · 40000", {"port": "40000", "instance": "a"*32}),
                 ("VLESS · direct · 40001", {"port": "40001", "instance": "b"*32})]
         with patch.dict(MENU["batch_limit"].__globals__, {
-            "choose": lambda *_: "wg", "node_rows": lambda *_: rows,
+            "choose": Mock(side_effect=["wg", None]), "node_rows": lambda *_: rows,
             "owned_command": owned, "auto_limit_options": options,
         }):
             MENU["batch_limit"](None, api)
@@ -65,7 +82,7 @@ class MenuTests(unittest.TestCase):
         app = SimpleNamespace(source=Path("/release"), script=Mock())
         owned = Mock()
         with patch.dict(MENU["firewall"].__globals__, {
-            "choose": lambda *_: "white-del", "owned_command": owned,
+            "choose": Mock(side_effect=["white-del", None]), "owned_command": owned,
         }):
             MENU["firewall"](app, api, "40000", owner="a"*32)
         owned.assert_called_once_with(api, "40000", "bash", app.source / "jieshu-admin.sh",
@@ -77,7 +94,7 @@ class MenuTests(unittest.TestCase):
         script = Mock(return_value="【端口 40000】 正常\n【端口 40002】 正常")
         app = SimpleNamespace(script=script)
         with patch.dict(MENU["firewall"].__globals__, {
-            "choose": lambda *_: "white-clear", "field": lambda *_: "全部",
+            "choose": Mock(side_effect=["white-clear", None]), "field": lambda *_: "全部",
         }):
             MENU["firewall"](app, api)
         self.assertEqual(script.call_args_list[0].args, ("jieshu-admin.sh", "white-list"))
@@ -105,7 +122,7 @@ class MenuTests(unittest.TestCase):
             with self.subTest(action=action):
                 view = Mock()
                 loader = SimpleNamespace(run_path=Mock(return_value={"limit_view": view}))
-                with patch.dict(MENU["limiter"].__globals__, {"choose": lambda *_: action, "runpy": loader}):
+                with patch.dict(MENU["limiter"].__globals__, {"choose": Mock(side_effect=[action, None]), "runpy": loader}):
                     MENU["limiter"](app, api, port)
                 view.assert_called_once_with(*expected, **kwargs)
         api.run.assert_not_called()
@@ -116,7 +133,7 @@ class MenuTests(unittest.TestCase):
         loader = SimpleNamespace(run_path=Mock(return_value={"limit_view": view}))
         clock = SimpleNamespace(strftime=lambda *_: "12:00:00", sleep=Mock(side_effect=KeyboardInterrupt))
         with patch.dict(MENU["limiter"].__globals__, {
-            "choose": lambda *_: "live", "runpy": loader, "time": clock,
+            "choose": Mock(side_effect=["live", None]), "runpy": loader, "time": clock,
         }):
             MENU["limiter"](SimpleNamespace(source=Path("/release")), api, "43018")
         view.assert_called_once_with(api, "43018", detailed=True)
