@@ -631,7 +631,7 @@ def backfill_command(key, address, endpoint="-"):
         "apt-get update; apt-get install -y ca-certificates curl python3; fi; "
         f"curl -fsSL {archive} -o \"$d/release.tgz\"; "
         "tar -xzf \"$d/release.tgz\" -C \"$d\" --strip-components=1 --wildcards -- '*/vpswg.sh' '*/wg-reconcile.py'; "
-        "bash \"$d/vpswg.sh\"; fi; "
+        "bash \"$d/vpswg.sh\"; install -m 700 \"$d/vpswg.sh\" \"$d/wg-reconcile.py\" /root/; fi; "
         f"/usr/local/sbin/wg_nat_set_peer.sh {args} )"
     )
 

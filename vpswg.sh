@@ -1737,4 +1737,6 @@ fi
 echo
 echo "仅当 NAT 已配置固定 UDP 入站并选择 VPS 主动连接时，改用下面这一行："
 printf "read -r -p 'Peer 名称: ' name && bash /root/nat.sh add \"\$name\" - '%s'\n" "$VPS_PUB"
+echo "如果 NAT 有端口映射或必须指定公开域名，改用下面这一行："
+printf "read -r -p 'Peer 名称: ' name && read -r -p 'NAT 公网域名或 IP:UDP 端口: ' endpoint && [[ -n \"\$endpoint\" ]] && WG_NAT_ENDPOINT=\"\$endpoint\" bash /root/nat.sh add \"\$name\" - '%s'\n" "$VPS_PUB"
 echo "NAT 添加成功后，回本机原样执行它打印的整行回填命令。"

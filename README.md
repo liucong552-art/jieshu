@@ -713,11 +713,11 @@ ip -6 addr show scope global
 
 ```bash
 jieshu-wg status wg-nat
-WG_EXPECTED_EXIT_IP=203.0.113.10 /usr/local/sbin/wg_nat_healthcheck.sh
+/usr/local/sbin/wg_nat_healthcheck.sh
 TZ=Asia/Shanghai journalctl -u wg-quick@wg-nat.service -u jieshu-wg-reconcile@wg-nat.service -u wg-nat-guard@wg-nat.service -u vless-managed-watchdog.service -n 100 --no-pager
 ```
 
-将 `203.0.113.10` 替换为预期的 NAT 公网出口 IPv4。接口已启动但握手为空时，优先核对两端公钥、地址及接收侧 UDP 端口。握手正常但出口不通时，检查 VPS 的 mark 路由和 NAT 的转发与 MASQUERADE。
+健康检查会直接显示实际公网出口 IPv4。接口已启动但握手为空时，优先核对两端公钥、地址及接收侧 UDP 端口。握手正常但出口不通时，检查 VPS 的 mark 路由和 NAT 的转发与 MASQUERADE。
 
 在 NAT 出口机检查单 Peer 域名和协调器：
 
@@ -1096,21 +1096,21 @@ WG-NAT 让 VLESS VPS 上的指定临时节点通过另一台机器的公网 IPv4
 在全新 **NAT 出口机** 以 root 执行以下一行。命令安装依赖，从同一份仓库快照安装助手和管理脚本，再初始化并接管 `wg-exit`。已有出口机请走[安全升级](#maintenance)。
 
 ```bash
-( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ ! -e /etc/wireguard/wg-exit.conf && ! -e /etc/wireguard/wg-exit.env && ! -e /etc/wireguard/wg-exit.jieshu/state.json ]] || { echo '已有 wg-exit，请使用第 6.6 节的升级命令' >&2; exit 1; }; umask 077; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 iputils-ping; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/nat.sh'; bash -n "$D/nat.sh"; python3 "$D/wg-reconcile.py" install; install -m 700 "$D/nat.sh" /root/nat.sh; bash /root/nat.sh init )
+( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ ! -e /etc/wireguard/wg-exit.conf && ! -e /etc/wireguard/wg-exit.env && ! -e /etc/wireguard/wg-exit.jieshu/state.json ]] || { echo '已有 wg-exit，请使用第 6.6 节的升级命令' >&2; exit 1; }; umask 077; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 iputils-ping; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/nat.sh'; bash -n "$D/nat.sh"; install -m 700 "$D/wg-reconcile.py" "$D/nat.sh" /root/; bash /root/nat.sh init )
 ```
 
-无法识别公网网卡时，核对网卡名，再将初始化命令最后一段替换为以下内容。启用固定 NAT UDP 入站时，也应在首次初始化前设置 `WG_LISTEN_PORT`。
+需要指定公网网卡或固定 UDP 监听端口时，**直接复制下面这一行**。按提示填写需要固定的项，其他项直接回车。它是上面默认安装命令的另一种选项，首次安装时二选一。
 
 ```bash
-WAN_IF=eth0 bash /root/nat.sh init
+( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ ! -e /etc/wireguard/wg-exit.conf && ! -e /etc/wireguard/wg-exit.env && ! -e /etc/wireguard/wg-exit.jieshu/state.json ]] || { echo '已有 wg-exit，请使用第 6.6 节的升级命令' >&2; exit 1; }; read -r -p '公网网卡（直接回车自动识别）: ' wan; read -r -p '固定 UDP 监听端口（直接回车使用默认）: ' port; umask 077; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 iputils-ping; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/nat.sh'; bash -n "$D/nat.sh"; install -m 700 "$D/wg-reconcile.py" "$D/nat.sh" /root/; WAN_IF="$wan" WG_LISTEN_PORT="$port" bash /root/nat.sh init )
 ```
 
 ### 2. 配置 VLESS VPS
 
-在已完成第 6.1 节、首次启用 WG-NAT 的 **VLESS VPS** 上以 root 执行以下一行。它安装依赖、生成 VPS 公钥，同时备好同一版本的接管助手和临时节点工具。第 4 步使用 NAT 分配的实际地址回填，再启用接管。这一顺序适用于第二台及后续 VPS。
+在已完成第 6.1 节、首次启用 WG-NAT 的 **VLESS VPS** 上以 root 执行以下一行。它安装依赖与恢复助手，生成 VPS 公钥并打印下一步的完整命令。初始接口等 NAT 分配地址后才启动，首次回填时自动接管。
 
 ```bash
-( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ ! -e /etc/wireguard/wg-nat.conf && ! -e /etc/wireguard/wg-nat.env && ! -e /etc/wireguard/wg-nat.jieshu/state.json && ! -e /usr/local/sbin/jieshu-wg ]] || { echo '已有 WG-NAT 环境，请参照第 6.6 节升级' >&2; exit 1; }; umask 077; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/vpswg.sh' '*/natjichang.sh'; bash -n "$D/vpswg.sh"; bash -n "$D/natjichang.sh"; install -m 700 "$D/wg-reconcile.py" "$D/vpswg.sh" "$D/natjichang.sh" /root/; bash /root/vpswg.sh )
+( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ ! -e /etc/wireguard/wg-nat.conf && ! -e /etc/wireguard/wg-nat.env && ! -e /etc/wireguard/wg-nat.jieshu/state.json ]] || { echo '已有 WG-NAT 环境，请参照第 6.6 节升级' >&2; exit 1; }; umask 077; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/vpswg.sh' '*/natjichang.sh'; bash -n "$D/vpswg.sh"; bash -n "$D/natjichang.sh"; install -m 700 "$D/wg-reconcile.py" "$D/vpswg.sh" "$D/natjichang.sh" /root/; bash /root/vpswg.sh )
 ```
 
 脚本会输出 VPS WireGuard 公钥。以后忘记时，在 **VLESS VPS** 查询：
@@ -1121,27 +1121,13 @@ cat /etc/wireguard/wg-nat.pub
 
 ### 3. 在 NAT 机添加 VPS
 
-在 **NAT 出口机** 执行：
-
-```bash
-bash /root/nat.sh add hy2 hy2.example.com '这里替换成VPS公钥'
-```
-
-这条命令中的三个参数分别是：
-
-- `hy2`：这台 VLESS VPS 在 NAT 机上的名称，可自行改成 `vps1`、`hk1` 等；以后查看、更新和删除都使用这个名称。
-- `hy2.example.com`：VLESS VPS 的公网 IPv4 域名，也可以直接填写公网 IPv4。
-- `'这里替换成VPS公钥'`：在 VLESS VPS 执行 `cat /etc/wireguard/wg-nat.pub` 得到的公钥。
-
-NAT 机会自动分配 WG 地址，并打印含实际 NAT 公钥和 VPS WG 地址的回填命令。已接管的 NAT 在线应用这条 Peer，其他 Peer 继续使用原接口和会话。域名一时解析不到时，登记仍可成功，协调器会继续为该 Peer 单独重试。
+把第 2 步在 VPS 打印的 **NAT 添加命令** 整行复制到 NAT 出口机执行。程序会询问 Peer 名称及 VPS 域名或 IPv4，VPS 公钥和自定义目标端口已填好。同名再次执行可更新，已有的 WG 地址会保留。已接管的 NAT 在线应用这一项，其他 Peer 继续使用原接口和会话。
 
 ### 4. 回到 VPS 执行回填命令
 
-在新 VPS 用 NAT 输出的公钥与 WG 地址替换下一行的两个示例值。此命令先用实际分配的地址完成回填，再接管 `wg-nat`。输出丢失时，可在 NAT 重新执行上一步的同名 `add`。
+把 NAT 输出的 **VPS 回填命令** 整行复制到对应 VPS 执行。真实 NAT 公钥和分配的 WG 地址已经填好，需要时会自动更新旧回填工具、应用地址并接管接口。同一条可以安全重复执行。无需另行复制公钥或运行迁移命令。
 
-```bash
-/usr/local/sbin/wg_nat_set_peer.sh '替换成NAT公钥' '10.66.66.3/24' && python3 /root/wg-reconcile.py install && jieshu-wg migrate wg-nat vps
-```
+回填命令丢失时，重新执行原来的同名 NAT 添加命令即可取得。
 
 忘记 NAT 出口机公钥时，在 **NAT 出口机** 查询：
 
@@ -1149,16 +1135,22 @@ NAT 机会自动分配 WG 地址，并打印含实际 NAT 公钥和 VPS WG 地�
 cat /etc/wireguard/wg-exit.pub
 ```
 
-回填并接管后检查出口。将示例 IP 换为 NAT 的实际公网出口 IPv4：
+回填成功后，直接在 VPS 运行下面这一行检查握手、防泄漏和实际出口：
 
 ```bash
-WG_EXPECTED_EXIT_IP=203.0.113.10 /usr/local/sbin/wg_nat_healthcheck.sh
+/usr/local/sbin/wg_nat_healthcheck.sh
 ```
 
 出现以下结果后再继续：
 
 ```text
 OK EXIT_IP=x.x.x.x
+```
+
+需要严格比对出口时，用下面一行并在提示后输入预期公网 IPv4：
+
+```bash
+read -r -p "预期 NAT 出口 IPv4: " ip && [[ -n "$ip" ]] && WG_EXPECTED_EXIT_IP="$ip" /usr/local/sbin/wg_nat_healthcheck.sh
 ```
 
 ### 5. 安装 WG-NAT 临时节点工具
@@ -1201,10 +1193,10 @@ bash /root/nat.sh del hy2
 
 #### 更新 VPS 的域名、IP 或公钥
 
-使用与原来相同的名称再次执行 `add`：
+可在对应 VPS 重新运行下面的一行。程序会打印带当前公钥和目标端口的 NAT 添加命令。在 NAT 原样执行，并按提示输入原 Peer 名称和新的域名或 IP：
 
 ```bash
-bash /root/nat.sh add hy2 hy2.example.com '当前VPS公钥'
+bash /root/vpswg.sh
 ```
 
 已接管时，同名 `add` 只更新目标 Peer，并保留原分配的 WG 地址。旧握手仍可用时，协调器保留当前有效 Endpoint。需要为这一台 VPS 指定独立 UDP 端口时，用以下命令替代同名 `add`，以后更新时继续带上该端口：
@@ -1265,11 +1257,13 @@ wg show wg-exit latest-handshakes
 
 旧部署在安装助手并完成备份后才执行接管。已有 NAT 机和 VPS 的完整升级命令见[第 6.6 节](#maintenance)。
 
-**可选的 VPS 主动拨号。** 仅用于已确认 NAT 固定 UDP 入站可达的部署。以 `51830` 为例，在第 1 步首次执行 `init` 时设置 `WG_LISTEN_PORT=51830`。第 3 步把 VPS 域名改为 `-`，登记后仍按第 4 步回填实际地址并接管。接管后在 VPS 指定 NAT 的公网端点：
+**可选的 VPS 主动连接。** 用第 1 步的可选安装命令设置固定 UDP 端口，并确认 NAT 的 UDP 入站可达。在 VPS 复制执行下面的一行，选择输出中的「VPS 主动连接」命令复制到 NAT，再把 NAT 输出的回填命令整行复制回 VPS。回填命令会带上 NAT 的公网 IPv4、配置的监听端口、公钥和分配的 WG 地址。
 
 ```bash
-/usr/local/sbin/wg_nat_set_peer.sh '替换成NAT公钥' '10.66.66.3/24' 'nat.example.com:51830'
+bash /root/vpswg.sh
 ```
+
+若上游有端口映射或需要指定公开域名，选择同一输出中「如果 NAT 有端口映射或必须指定公开域名」那一行。在 NAT 按提示输入名称和公开 Endpoint，VPS 公钥已由程序填好。
 
 非默认接口与高级路由设置见[恢复组件说明](docs/wg-nat-recovery.md#行为与运维)。
 
@@ -1444,13 +1438,13 @@ curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/jieshu/main/traffic
 在已有项目安装、使用默认 `wg-nat` 接口的 VPS 上以 root 执行。命令备份 WG、VLESS 配置和状态，下载同版本组件，接管尚未受管的接口，再更新 guard、VLESS 管理模块和 NAT 节点工具。已有受管接口跳过接管步骤。自定义接口名或路由参数先核对本机配置，保留其现有值。
 
 ```bash
-( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ -s /etc/wireguard/wg-nat.conf && -s /etc/wireguard/wg-nat.env && -d /var/lib/vless-reality && -d /usr/local/etc/xray && -d /usr/local/lib/vless-reality ]] || { echo '未找到现有 wg-nat 或 VLESS 模块，请核对环境' >&2; exit 1; }; umask 077; install -d -m 700 /root/wg-backups; B=$(mktemp -d /root/wg-backups/vps.XXXXXX); printf '备份目录：%s\n' "$B"; tar -C / -czf "$B/vps.tgz" etc/wireguard etc/systemd/system var/lib/vless-reality usr/local/etc/xray usr/local/lib/vless-reality; for F in /etc/default/vless-reality /root/vpswg.sh /root/vless.sh /root/natjichang.sh /usr/local/sbin/jieshu-wg /usr/local/sbin/wg_nat*.sh /usr/local/sbin/vless_*.sh; do if [[ -e "$F" ]]; then cp -a --parents -- "$F" "$B"; fi; done; iptables-save > "$B/iptables.rules"; ip6tables-save > "$B/ip6tables.rules"; nft list ruleset > "$B/nftables.rules"; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/vpswg.sh' '*/vless.sh' '*/natjichang.sh'; for F in vpswg.sh vless.sh natjichang.sh; do bash -n "$D/$F"; done; python3 "$D/wg-reconcile.py" install; if [[ ! -f /etc/wireguard/wg-nat.jieshu/state.json ]]; then jieshu-wg migrate wg-nat vps --observe; jieshu-wg migrate wg-nat vps; fi; install -m 700 "$D/vpswg.sh" "$D/vless.sh" "$D/natjichang.sh" /root/; bash /root/vpswg.sh; bash /root/vless.sh; bash /root/natjichang.sh; jieshu-wg status wg-nat )
+( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ -s /etc/wireguard/wg-nat.conf && -s /etc/wireguard/wg-nat.env && -d /var/lib/vless-reality && -d /usr/local/etc/xray && -d /usr/local/lib/vless-reality ]] || { echo '未找到现有 wg-nat 或 VLESS 模块，请核对环境' >&2; exit 1; }; umask 077; install -d -m 700 /root/wg-backups; B=$(mktemp -d /root/wg-backups/vps.XXXXXX); printf '备份目录：%s\n' "$B"; tar -C / -czf "$B/vps.tgz" etc/wireguard etc/systemd/system var/lib/vless-reality usr/local/etc/xray usr/local/lib/vless-reality; for F in /etc/default/vless-reality /root/vpswg.sh /root/vless.sh /root/natjichang.sh /usr/local/sbin/jieshu-wg /usr/local/sbin/wg_nat*.sh /usr/local/sbin/vless_*.sh; do if [[ -e "$F" ]]; then cp -a --parents -- "$F" "$B"; fi; done; iptables-save > "$B/iptables.rules"; ip6tables-save > "$B/ip6tables.rules"; nft list ruleset > "$B/nftables.rules"; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/vpswg.sh' '*/vless.sh' '*/natjichang.sh'; for F in vpswg.sh vless.sh natjichang.sh; do bash -n "$D/$F"; done; install -m 700 "$D/wg-reconcile.py" "$D/vpswg.sh" "$D/vless.sh" "$D/natjichang.sh" /root/; bash /root/vpswg.sh; bash /root/vless.sh; bash /root/natjichang.sh; jieshu-wg status wg-nat )
 ```
 
-查看握手和出口。将示例 IP 换为实际 NAT 公网出口 IPv4：
+直接检查握手与实际出口：
 
 ```bash
-WG_EXPECTED_EXIT_IP=203.0.113.10 /usr/local/sbin/wg_nat_healthcheck.sh
+/usr/local/sbin/wg_nat_healthcheck.sh
 ```
 
 已有 NAT 临时节点下次启动会加载新版业务 DNS 配置。确认出口和节点资料后，可在维护窗口逐个重启需要立即应用新配置的节点。先用 `vless_audit.sh` 核对真实 TAG，再替换命令中的整个示例单元名：
@@ -1472,7 +1466,7 @@ systemctl restart vless-temp-nat-20261208093000-a1b2.service
 **已有 NAT 机常规升级。** 适用于已有项目配置与 `wg-exit.env` 的默认 `wg-exit`。先备份，再在原接口上接管，最后刷新 NAT 防火墙和管理入口。当前 Peer 清单会保留。已确认废弃的记录可在升级后单独在线删除。
 
 ```bash
-( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ -s /etc/wireguard/wg-exit.conf && -s /etc/wireguard/wg-exit.env ]] || { echo '未找到现有 wg-exit 配置或状态文件，请核对环境' >&2; exit 1; }; umask 077; install -d -m 700 /root/wg-backups; B=$(mktemp -d /root/wg-backups/nat.XXXXXX); printf '备份目录：%s\n' "$B"; tar -C /etc -czf "$B/nat.tgz" wireguard systemd/system; for F in /root/nat.sh /usr/local/sbin/jieshu-wg /usr/local/sbin/wg_exit_firewall.sh /usr/local/sbin/vr_wg_peer_probe.sh; do if [[ -e "$F" ]]; then cp -a --parents -- "$F" "$B"; fi; done; iptables-save > "$B/iptables.rules"; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 iputils-ping; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/nat.sh'; bash -n "$D/nat.sh"; python3 "$D/wg-reconcile.py" install; if [[ ! -f /etc/wireguard/wg-exit.jieshu/state.json ]]; then jieshu-wg migrate wg-exit exit --observe; jieshu-wg migrate wg-exit exit; fi; install -m 700 "$D/nat.sh" /root/nat.sh; bash /root/nat.sh init; jieshu-wg status wg-exit )
+( set -euo pipefail; [[ $EUID -eq 0 ]] || { echo '请以 root 执行' >&2; exit 1; }; [[ -s /etc/wireguard/wg-exit.conf && -s /etc/wireguard/wg-exit.env ]] || { echo '未找到现有 wg-exit 配置或状态文件，请核对环境' >&2; exit 1; }; umask 077; install -d -m 700 /root/wg-backups; B=$(mktemp -d /root/wg-backups/nat.XXXXXX); printf '备份目录：%s\n' "$B"; tar -C /etc -czf "$B/nat.tgz" wireguard systemd/system; for F in /root/nat.sh /usr/local/sbin/jieshu-wg /usr/local/sbin/wg_exit_firewall.sh /usr/local/sbin/vr_wg_peer_probe.sh; do if [[ -e "$F" ]]; then cp -a --parents -- "$F" "$B"; fi; done; iptables-save > "$B/iptables.rules"; REF=main; D=$(mktemp -d); trap 'rm -rf -- "$D"' EXIT; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 iputils-ping; curl -fsSL "https://codeload.github.com/liucong552-art/jieshu/tar.gz/$REF" -o "$D/release.tgz"; tar -xzf "$D/release.tgz" -C "$D" --strip-components=1 --wildcards -- '*/wg-reconcile.py' '*/nat.sh'; bash -n "$D/nat.sh"; install -m 700 "$D/wg-reconcile.py" "$D/nat.sh" /root/; bash /root/nat.sh init; jieshu-wg status wg-exit )
 ```
 
 **清理遗留 Peer。** 先核对名称、公钥、`/32` 和正常 Peer 的握手。下例仅在确认 `ceshi2` 确为废弃记录后执行。删除后复核正常 Peer 与实际出口，确认没有其他依赖，再用编辑器精确删除先前添加的临时 hosts 行。
