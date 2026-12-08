@@ -2,6 +2,22 @@
 # Existing CLI operations from the project reference. The menu supplies validated inputs.
 set -euo pipefail
 umask 077
+
+read_blacklist_nft() {
+  local result code
+  if result="$(LC_ALL=C nft -n list "$@" 2>&1)"; then
+    printf '%s\n' "$result"
+  else
+    code=$?
+    # Absent optional nftables objects mean there are no entries of this type.
+    if [[ ${result%%$'\n'*} == 'Error: No such file or directory' ]]; then
+      return 0
+    fi
+    printf '%s\n' "$result" >&2
+    return "$code"
+  fi
+}
+
 # Instance-scoped calls already hold this lock in jieshu-portstate manage.
 case "${1:-}" in
   pause|unpause|black-add|black-del|black-clear|white-set|white-del)
@@ -56,7 +72,9 @@ if not rows or any(row.get("comment") != tag for row in rows):
     bash -c 'set -euo pipefail; (( EUID==0 )) || { echo "需root权限"; exit 1; }; [[ $P =~ ^[1-9][0-9]{0,4}$ ]] && (( P<=65535 )) || { echo "端口无效"; exit 1; }; read -r -a A <<< "$IPS"; (( ${#A[@]} > 0 )) || { echo "IP列表为空"; exit 1; }; NETS=$(python3 -B -c "import ipaddress,sys; [print(ipaddress.IPv4Network(s,strict=True)) for s in sys.argv[1:]]" "${A[@]}"); exec 9>/run/jsh-cidrban.lock; flock -x 9; if ! nft list table inet jsh_cidrban >/dev/null 2>&1; then printf "%s\n" "add table inet jsh_cidrban" "add chain inet jsh_cidrban pre { type filter hook prerouting priority -150; policy accept; }" | nft -f -; fi; for NET in $NETS; do MARK="jshcidr:$P:$NET"; RULES="$(nft -a list chain inet jsh_cidrban pre)"; if ! grep -Fq -e "comment \"$MARK\"" -e "comment \"$MARK jieshu-node:" <<<"$RULES"; then if [[ -n "${JIESHU_RULE_OWNER:-}" ]]; then [[ "$JIESHU_RULE_OWNER" =~ ^[0-9a-f]{32}$ ]] || exit 1; MARK="$MARK jieshu-node:$JIESHU_RULE_OWNER"; fi; printf "add rule inet jsh_cidrban pre ip saddr %s meta l4proto { tcp, udp } th dport %s counter drop comment \"%s\"\n" "$NET" "$P" "$MARK" | nft -f -; fi; done; umask 077; nft list table inet jsh_cidrban >/etc/jsh-cidrban.nft.tmp; mv -f /etc/jsh-cidrban.nft.tmp /etc/jsh-cidrban.nft; printf "%s\n" "[Unit]" "Description=Jieshu CIDR port blacklist" "After=nftables.service" "Before=network.target" "[Service]" "Type=oneshot" "ExecStart=/usr/sbin/nft -f /etc/jsh-cidrban.nft" "[Install]" "WantedBy=multi-user.target" >/etc/systemd/system/jsh-cidrban.service; systemctl daemon-reload; systemctl enable jsh-cidrban.service >/dev/null; echo "已封禁端口 $P：${A[*]}"'
     ;;
   black-list)
-    { nft -n list chain inet jsh_cidrban pre 2>/dev/null | sed -E 's/ jieshu-node:[0-9a-f]{32}"/"/g' | sed -n 's/.*comment "jshcidr:\([0-9][0-9]*\):\([^"]*\)".*/\1 \2/p'; nft -n list set inet jsh_ipban banned 2>/dev/null | awk '/elements =/ {inside=1} inside {gsub(/[{},]/," "); for(i=1;i<=NF-2;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $(i+1)=="." && $(i+2) ~ /^[0-9]+$/) print $(i+2),$i}'; } | sort -k1,1n -k2,2V -u | awk 'BEGIN{print "========== IP黑名单总览 =========="} {if($1!=p){if(NR>1)printf "  小计：%d项\n\n",c; p=$1; c=0; ports++; printf "【端口 %s】\n",p} addr=$2; if(addr ~ /\/32$/)sub(/\/32$/,"",addr); printf "  %-22s %s\n",addr,(index(addr,"/")?"整个网段":"单独IP"); c++; total++} END{if(total){printf "  小计：%d项\n",c}else print "没有查到这两套黑名单的封禁条目"; printf "\n总计：%d个端口，%d项封禁\n",ports,total}'
+    cidr="$(read_blacklist_nft chain inet jsh_cidrban pre)"
+    legacy="$(read_blacklist_nft set inet jsh_ipban banned)"
+    { printf '%s\n' "$cidr" | sed -E 's/ jieshu-node:[0-9a-f]{32}"/"/g' | sed -n 's/.*comment "jshcidr:\([0-9][0-9]*\):\([^"]*\)".*/\1 \2/p'; printf '%s\n' "$legacy" | awk '/elements =/ {inside=1} inside {gsub(/[{},]/," "); for(i=1;i<=NF-2;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $(i+1)=="." && $(i+2) ~ /^[0-9]+$/) print $(i+2),$i}'; } | sort -k1,1n -k2,2V -u | awk 'BEGIN{print "========== IP黑名单总览 =========="} {if($1!=p){if(NR>1)printf "  小计：%d项\n\n",c; p=$1; c=0; ports++; printf "【端口 %s】\n",p} addr=$2; if(addr ~ /\/32$/)sub(/\/32$/,"",addr); printf "  %-22s %s\n",addr,(index(addr,"/")?"整个网段":"单独IP"); c++; total++} END{if(total){printf "  小计：%d项\n",c}else print "没有查到这两套黑名单的封禁条目"; printf "\n总计：%d个端口，%d项封禁\n",ports,total}'
     ;;
   black-del)
     bash -c 'set -euo pipefail; (( EUID==0 )) || { echo "需root权限"; exit 1; }; [[ $P =~ ^[1-9][0-9]{0,4}$ ]] && (( P<=65535 )) || { echo "端口无效"; exit 1; }; read -r -a A <<< "$IPS"; (( ${#A[@]} > 0 )) || { echo "IP列表为空"; exit 1; }; NETS=$(python3 -B -c "import ipaddress,sys; [print(ipaddress.IPv4Network(s,strict=True)) for s in sys.argv[1:]]" "${A[@]}"); exec 8>/run/jsh-ipban.lock; flock -x 8; exec 9>/run/jsh-cidrban.lock; flock -x 9; N=0; for NET in $NETS; do if [[ -z "${JIESHU_RULE_OWNER:-}" && $NET == */32 ]] && nft list set inet jsh_ipban banned >/dev/null 2>&1; then IP=${NET%/32}; if nft get element inet jsh_ipban banned "{ $IP . $P }" >/dev/null 2>&1; then nft delete element inet jsh_ipban banned "{ $IP . $P }"; N=$((N+1)); fi; fi; if nft list chain inet jsh_cidrban pre >/dev/null 2>&1; then MARK="jshcidr:$P:$NET"; for H in $(nft -a list chain inet jsh_cidrban pre | { if [[ -n "${JIESHU_RULE_OWNER:-}" ]]; then grep -F "comment \"$MARK jieshu-node:$JIESHU_RULE_OWNER\""; else sed -E "s/ jieshu-node:[0-9a-f]{32}\"/\"/g" | grep -F "comment \"$MARK\""; fi; } | sed -n "s/.*# handle \([0-9][0-9]*\).*/\1/p" || true); do nft delete rule inet jsh_cidrban pre handle "$H"; N=$((N+1)); done; fi; done; if [[ -z "${JIESHU_RULE_OWNER:-}" ]] && nft list table inet jsh_ipban >/dev/null 2>&1; then umask 077; nft list table inet jsh_ipban >/etc/jsh-ipban.nft.tmp; mv -f /etc/jsh-ipban.nft.tmp /etc/jsh-ipban.nft; fi; if nft list table inet jsh_cidrban >/dev/null 2>&1; then REM=$(nft -j list chain inet jsh_cidrban pre | python3 -B -c "import json,sys; print(sum(\"rule\" in x for x in json.load(sys.stdin)[\"nftables\"]))"); if [[ $REM == 0 ]]; then systemctl disable jsh-cidrban.service >/dev/null 2>&1 || true; nft delete table inet jsh_cidrban; rm -f /etc/jsh-cidrban.nft /etc/jsh-cidrban.nft.tmp /etc/systemd/system/jsh-cidrban.service; systemctl daemon-reload; else umask 077; nft list table inet jsh_cidrban >/etc/jsh-cidrban.nft.tmp; mv -f /etc/jsh-cidrban.nft.tmp /etc/jsh-cidrban.nft; fi; fi; echo "端口 $P 已解除 $N 条指定封禁；其他端口保持不变"'
