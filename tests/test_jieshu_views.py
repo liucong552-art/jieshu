@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
 from contextlib import redirect_stdout
@@ -132,15 +133,85 @@ class ViewTests(unittest.TestCase):
                      "UDP IPv4：192.0.2.44\nUDP IPv6：2001:db8::6\n"
                      "【端口 40001】 未生效 | 开机恢复：未启用\n协议：TCP\n"
                      "TCP IPv4：192.0.2.45\nTCP IPv6：全部拦截")
-        rendered = self.capture(lambda: VIEWS["firewall_view"](whitelist, "white-list", "40000"), width=70)
+        with TemporaryDirectory() as directory:
+            rendered = self.capture(lambda: VIEWS["whitelist_view"](whitelist, "40000", directory=Path(directory)),
+                                    width=70)
         self.assert_aligned(rendered, 70)
-        for value in ("40000", "TCP", "UDP", "192.0.2.44", "2001:db8::5", "2001:db8::6", "已启用"):
+        for value in ("40000", "TCP", "UDP", "192.0.2.44", "2001:db8::5", "2001:db8::6", "未启用"):
             self.assertIn(value, rendered)
         self.assertNotIn("40001", rendered)
-        paused = "端口: 40000\nTCP : YES\nUDP : NO\n状态: ⚠️ 规则不完整"
-        rendered = self.capture(lambda: VIEWS["firewall_view"](paused, "pause-list"))
-        self.assertIn("规则不完整", rendered)
-        self.assertIn("未封禁", rendered)
+
+    def test_whitelist_rows_merge_only_matching_live_and_saved_rules(self):
+        def block(port, values, boot="未启用"):
+            lines = [f"【端口 {port}】 正常 | 开机恢复：{boot}"]
+            for protocol, ipv4 in values:
+                lines += [f"{protocol} IPv4：{ipv4}", f"{protocol} IPv6：禁止"]
+            return "\n".join(lines)
+
+        report = "\n".join((
+            block(10000, [("UDP", "192.0.2.2"), ("TCP", "192.0.2.1")]),
+            block(9000, [("UDP", "192.0.2.1、192.0.2.2"), ("TCP", "192.0.2.2、192.0.2.1")]),
+            block(10001, [("UDP", "192.0.2.1")]),
+            block(9001, [("TCP", "192.0.2.1"), ("UDP", "192.0.2.1")], "已启用"),
+        ))
+        with TemporaryDirectory() as directory:
+            saved = Path(directory) / "9001.nft"
+            saved.write_text('add rule inet s5wl_9001 input meta nfproto ipv4 iifname != "lo" tcp dport 9001 '
+                             'ip saddr != { 192.0.2.1 } drop\n'
+                             'add rule inet s5wl_9001 input meta nfproto ipv6 iifname != "lo" tcp dport 9001 drop\n',
+                             encoding="utf-8")
+            result = self.capture(lambda: VIEWS["whitelist_view"](report, directory=saved.parent))
+        rows = [tuple(cell.strip() for cell in line[1:-1].split("│"))
+                for line in result.splitlines() if re.match(r"^┃ *[0-9]", line)]
+        self.assertEqual([(r[0], r[3]) for r in rows], [
+            ("9000", "TCP+UDP"), ("9001", "TCP"), ("9001", "UDP"),
+            ("10000", "TCP"), ("10000", "UDP"), ("10001", "UDP"),
+        ])
+        self.assertEqual([r[2] for r in rows if r[0] == "9001"], ["已启用", "未启用"])
+
+    def test_pause_rows_keep_single_protocol_and_pending_restore(self):
+        owner = "a" * 32
+        tcp = 'iifname != "lo" tcp dport {} reject with tcp reset'
+        udp = 'iifname != "lo" udp dport {} drop'
+        reports = {
+            "tables": "table inet pause_vless_10000\ntable inet pause_vless_9000",
+            "pause_vless_10000": tcp.format(10000) + f' comment "jieshu-node:{owner}"',
+            "pause_vless_9000": "\n".join((tcp.format(9000), udp.format(9000))),
+        }
+        api = SimpleNamespace(run=lambda *args, **_: SimpleNamespace(
+            returncode=0, stdout=reports[args[-2] if args[-1] == "input" else args[-1]]))
+        with TemporaryDirectory() as directory:
+            (Path(directory) / "10000").write_text(owner, encoding="ascii")
+            result = self.capture(lambda: VIEWS["pause_view"](api, directory=Path(directory)))
+        rows = [tuple(cell.strip() for cell in line[1:-1].split("│")[:4])
+                for line in result.splitlines() if re.match(r"^┃ *[0-9]", line)]
+        self.assertEqual(rows, [
+            ("9000", "TCP+UDP", "已封禁", "未登记"),
+            ("10000", "TCP", "已封禁", "已登记"),
+            ("10000", "UDP", "未生效", "已登记"),
+        ])
+
+    def test_blacklist_rows_pair_legacy_and_keep_different_protocol_rules(self):
+        cidr = (
+            'ip saddr 192.0.2.0/24 udp dport 10000 counter packets 0 bytes 0 drop comment "jshcidr:10000:192.0.2.0/24"\n'
+            'ip saddr 198.51.100.1 tcp dport 10000 counter packets 1 bytes 60 drop comment "jshcidr:10000:198.51.100.1/32"\n'
+            'ip saddr 203.0.113.1 meta l4proto { 6, 17 } th dport 10001 counter drop comment "jshcidr:10001:203.0.113.1/32"'
+        )
+        legacy = ('elements = { 192.0.2.1 . 9000 }\n'
+                  'meta l4proto { tcp, udp } ip saddr . th dport @banned drop')
+        reports = {"jsh_cidrban": cidr, "jsh_ipban": legacy, "jsh-cidrban.service": ""}
+        api = SimpleNamespace(run=lambda *args, **_: SimpleNamespace(returncode=0, stdout=reports[args[-1]]))
+        with TemporaryDirectory() as directory:
+            (Path(directory) / "jsh-cidrban.nft").write_text(cidr.splitlines()[1], encoding="utf-8")
+            result = self.capture(lambda: VIEWS["blacklist_view"](api, directory=Path(directory)))
+        rows = [tuple(cell.strip() for cell in line[1:-1].split("│"))
+                for line in result.splitlines() if re.match(r"^┃ *[0-9]", line)]
+        self.assertEqual([(r[0], r[1], r[2], r[5]) for r in rows], [
+            ("9000", "TCP+UDP", "192.0.2.1", "未启用"),
+            ("10000", "TCP", "198.51.100.1", "已启用"),
+            ("10000", "UDP", "192.0.2.0/24", "未启用"),
+            ("10001", "TCP+UDP", "203.0.113.1", "未启用"),
+        ])
 
     def test_reset_table_uses_metadata_only_and_orders_upcoming_entries(self):
         step = VIEWS["D30"]

@@ -1,5 +1,6 @@
 """Read-only combined node views and diagnostics."""
 import datetime as dt
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -408,39 +409,181 @@ def wg_probe_status(peer, result=None):
     render_table(headers, [row])
 
 
-def firewall_view(report, action, port=None):
-    rows = []
-    if action == "pause-list":
-        headers = ("端口", "TCP 封禁", "UDP 封禁", "状态")
-        for number, tcp, udp in re.findall(r"(?m)^端口: (\d+)\nTCP : (YES|NO)\nUDP : (YES|NO)$", report):
-            state = "完整封禁" if tcp == udp == "YES" else "规则不完整"
-            rows.append((number, "已封禁" if tcp == "YES" else "未封禁",
-                         "已封禁" if udp == "YES" else "未封禁", state))
-    else:
-        blocks = re.split(r"(?m)^【端口 (\d+)】", report)[1:]
-        if action == "black-list":
-            headers = ("端口", "来源地址", "类型")
-            for number, block in zip(blocks[::2], blocks[1::2]):
-                entries = re.findall(r"(?m)^ +([\d./]+) +(整个网段|单独IP)$", block)
-                rows.extend((number, address, kind) for address, kind in entries)
-        else:
-            headers = ("端口", "状态", "开机恢复", "协议", "允许的 IPv4", "允许的 IPv6")
-            for number, block in zip(blocks[::2], blocks[1::2]):
-                info = re.match(r" ([^\n|]+) \| 开机恢复：([^\n]+)", block)
-                if info is None:
-                    rows.append((number, "无法确认", "—", "—", "—", "—"))
-                    continue
-                values = dict(re.findall(r"(?m)^((?:TCP|UDP) IPv[46])：([^\n]*)", block))
-                protocols = dict.fromkeys(key.split()[0] for key in values)
-                for protocol in protocols or ("—",):
-                    rows.append((number, *info.groups(), protocol,
-                                 *(values.get(f"{protocol} IPv{version}", "—") for version in (4, 6))))
-    visible = [row for row in rows if port is None or row[0] == port]
+FIREWALL_PROTOCOLS = ("TCP", "UDP")
+
+
+def protocol_groups(entries, *, merge=True):
+    if merge and "TCP" in entries and "UDP" in entries and entries["TCP"] == entries["UDP"]:
+        yield "TCP+UDP", entries["TCP"]
+        if "—" in entries:
+            yield "—", entries["—"]
+        return
+    for protocol in (*FIREWALL_PROTOCOLS, "—"):
+        if protocol in entries:
+            yield protocol, entries[protocol]
+
+
+def render_firewall(headers, rows, port):
+    visible = sorted((row for row in rows if port is None or row[0] == port),
+                     key=lambda row: int(row[0]))
     if visible:
         render_table(headers, visible, right=(0,))
     else:
         print(f"端口 {port} 无此类访问限制。" if port else "当前无此类访问限制。")
+
+
+def saved_firewall_text(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+def saved_whitelist(text, port):
+    # The writer stores one rule per protocol and address family.
+    rules = re.findall(
+        rf'(?m)^add rule inet s5wl_{port} input meta nfproto ipv([46]) '
+        rf'iifname != "lo" (tcp|udp) dport {port} (?:(?:ip|ip6) saddr != \{{ ([^}}]+) \}} )?drop(?: |$)',
+        text,
+    )
+    return {(protocol.upper(), version): normalize_allowlist(addresses.split(", ")) if addresses else "禁止"
+            for version, protocol, addresses in rules}
+
+
+def normalize_allowlist(addresses):
+    return "、".join(sorted(set(addresses)))
+
+
+def whitelist_view(report, port=None, *, directory=Path("/etc/jsh-whitelist")):
+    rows = []
+    headers = ("端口", "状态", "开机恢复", "协议", "允许的 IPv4", "允许的 IPv6")
+    blocks = re.split(r"(?m)^【端口 (\d+)】", report)[1:]
+    for number, block in zip(blocks[::2], blocks[1::2]):
+        info = re.match(r" ([^\n|]+) \| 开机恢复：([^\n]+)", block)
+        if info is None:
+            rows.append((number, "无法确认", "—", "—", "—", "—"))
+            continue
+        state, boot = info.groups()
+        live = {(proto, version): value for proto, version, value in
+                re.findall(r"(?m)^(TCP|UDP) IPv([46])：([^\n]*)", block)}
+        saved = saved_whitelist(saved_firewall_text(directory / f"{number}.nft"), number)
+        entries = {}
+        for protocol in FIREWALL_PROTOCOLS:
+            keys = [(protocol, version) for version in ("4", "6")]
+            current = [live.get(key) for key in keys]
+            restored = [saved.get(key) for key in keys]
+            if not any(current + restored):
+                continue
+            status = state if any(current) else "未生效"
+            recovery = boot if any(restored) else "未启用"
+            if recovery == "已启用" and None in restored:
+                recovery += "\n配置不完整"
+            values = []
+            for active, configured in zip(current, restored):
+                active = normalize_allowlist((active or configured or "—").split("、"))
+                if configured and configured != active:
+                    active += f"\n恢复：{configured}"
+                values.append(active)
+            entries[protocol] = (status, recovery, *values, restored)
+        if not entries:
+            entries["—"] = (state, boot, "—", "—", None)
+        for protocol, (status, recovery, ipv4, ipv6, _) in protocol_groups(entries, merge=state != "规则异常"):
+            rows.append((number, status, recovery, protocol, ipv4, ipv6))
+    render_firewall(headers, rows, port)
     return [row[0] for row in rows]
+
+
+def firewall_nft(api, *target, optional=False):
+    result = api.run("nft", "-n", "list", *target, capture=True, check=False, env={"LC_ALL": "C"})
+    if result.returncode:
+        if optional and result.stderr.startswith("Error: No such file or directory"):
+            return ""
+        raise api.Failure(result.stderr.strip() or "无法读取防火墙规则。")
+    return result.stdout
+
+
+def pause_view(api, port=None, *, directory=Path("/var/lib/jieshu/node-pauses")):
+    rows = []
+    tables = firewall_nft(api, "tables")
+    live = set(re.findall(r"(?m)^table inet pause_vless_([0-9]{1,5})$", tables))
+    saved = {path.name for path in directory.glob("*") if re.fullmatch(r"[0-9]{1,5}", path.name)}
+    for number in live | saved:
+        if port is not None and number != port:
+            continue
+        chain = firewall_nft(api, "chain", "inet", f"pause_vless_{number}", "input", optional=True) if number in live else ""
+        owner = saved_firewall_text(directory / number).strip()
+        configured = re.fullmatch(r"[a-f0-9]{32}", owner) is not None
+        entries = {}
+        for protocol, verdict in (("TCP", "reject with tcp reset"), ("UDP", "drop")):
+            rules = re.findall(rf"(?m)^.*\b{protocol.lower()} dport {number}\s+.*$", chain)
+            if not rules and not configured:
+                continue
+            standard = re.fullmatch(rf'iifname != "lo" {protocol.lower()} dport {number} {verdict}'
+                                    r'(?: comment "jieshu-node:([a-f0-9]{32})")?',
+                                    rules[0].strip()) if len(rules) == 1 else None
+            boot = "已登记" if configured else "未登记"
+            if configured and rules and (not standard or standard[1] != owner):
+                boot = "配置不一致"
+            status = "已封禁" if standard else "规则异常" if rules else "未生效"
+            entries[protocol] = (status, boot)
+        state = "完整封禁" if sum(status == "已封禁" for status, _ in entries.values()) == 2 else "规则不完整"
+        for protocol, (status, boot) in protocol_groups(entries or {"—": ("未封禁", "未登记")},
+                                                        merge=state == "完整封禁" or not chain):
+            rows.append((number, protocol, status, boot, state))
+    render_firewall(("端口", "协议", "封禁", "开机恢复", "状态"), rows, port)
+
+
+def blacklist_entries(text, *, legacy):
+    protocols = {"6": "TCP", "17": "UDP", "tcp": "TCP", "udp": "UDP"}
+    if legacy:
+        elements = re.search(r"elements\s*=\s*\{([^}]*)\}", text)
+        if elements is None:
+            return set()
+        rule = re.search(r"meta l4proto (\{[^}]+\}|\w+) ip saddr \. th dport @banned drop", text)
+        enabled = set(protocols[p] for p in re.findall(r"\w+", rule[1]) if p in protocols) if rule else {"—"}
+        return {(p, protocol, address) for address, p in re.findall(r"([\d.]+) \. (\d+)", elements[1])
+                for protocol in enabled}
+
+    entries = set()
+    for line in text.splitlines():
+        tag = re.search(r' comment "jshcidr:(\d+):([\d./]+)(?: jieshu-node:[a-f0-9]{32})?"$', line)
+        if tag is None:
+            continue
+        number, address = tag.groups()
+        try:
+            source = ipaddress.IPv4Network(address)
+        except ValueError:
+            entries.add((number, "—", address))
+            continue
+        address = str(source.network_address) if source.prefixlen == 32 else str(source)
+        rule = re.fullmatch(rf'ip saddr {re.escape(address)}(?:/32)? '
+                            rf'(?:(tcp|udp) dport {number}|meta l4proto (\{{[^}}]+\}}|\w+) th dport {number})'
+                            r' (?:counter(?: packets \d+ bytes \d+)? )?drop', line[:tag.start()].strip())
+        enabled = {protocols[p] for p in re.findall(r"\w+", rule[1] or rule[2]) if p in protocols} if rule else set()
+        entries.update((number, protocol, address) for protocol in enabled or {"—"})
+    return entries
+
+
+def blacklist_view(api, port=None, *, directory=Path("/etc")):
+    entries = {}
+    for service, table in (("jsh-cidrban", "jsh_cidrban"), ("jsh-ipban", "jsh_ipban")):
+        legacy = table == "jsh_ipban"
+        live = blacklist_entries(firewall_nft(api, "table", "inet", table, optional=True), legacy=legacy)
+        saved = blacklist_entries(saved_firewall_text(directory / f"{service}.nft"), legacy=legacy)
+        boot = bool(saved) and api.run("systemctl", "is-enabled", "--quiet", f"{service}.service",
+                                       capture=True, check=False).returncode == 0
+        for number, protocol, address in live | saved:
+            key = number, protocol, address
+            status = "规则异常" if protocol == "—" else "已封禁" if key in live else "未生效"
+            recovery = "已启用" if boot and key in saved else "未启用"
+            entries.setdefault(number, {}).setdefault(protocol, set()).add((address, status, recovery))
+    rows = []
+    for number, protocols in entries.items():
+        for protocol, rules in protocol_groups(protocols):
+            for address, status, recovery in sorted(rules):
+                kind = "整个网段" if "/" in address else "单独IP"
+                rows.append((number, protocol, address, kind, status, recovery))
+    render_firewall(("端口", "协议", "来源地址", "类型", "状态", "开机恢复"), rows, port)
 
 
 def tcp_connections(report, port):

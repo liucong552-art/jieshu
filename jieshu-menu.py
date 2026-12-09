@@ -277,8 +277,8 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
 def firewall_action(app, api, operation, label, selected_port, owned, owner):
     if operation == "white-clear":
         report = app.script("jieshu-admin.sh", "white-list", capture=True)
-        view = runpy.run_path(str(Path(__file__).with_name("jieshu-views.py")))["firewall_view"]
-        ports = dict.fromkeys(view(report, "white-list"))
+        view = runpy.run_path(str(Path(__file__).with_name("jieshu-views.py")))["whitelist_view"]
+        ports = dict.fromkeys(view(report))
         if ports and field("这些端口将不再限制来源 IP。输入 全部 确认") == "全部":
             app.script("jieshu-admin.sh", "white-del", "--all", env={"JIESHU_WHITE_REMOVE_PORTS": ",".join(ports)})
         return
@@ -286,9 +286,11 @@ def firewall_action(app, api, operation, label, selected_port, owned, owner):
         runpy.run_path(str(app.source / "jieshu-history.py"))["menu"](app, api, integer)
         return
     if operation.endswith("-list"):
-        report = app.script("jieshu-admin.sh", operation, capture=True)
-        view = runpy.run_path(str(Path(__file__).with_name("jieshu-views.py")))["firewall_view"]
-        view(report, operation, selected_port)
+        views = runpy.run_path(str(Path(__file__).with_name("jieshu-views.py")))
+        if operation == "white-list":
+            views["whitelist_view"](app.script("jieshu-admin.sh", operation, capture=True), selected_port)
+        else:
+            views["blacklist_view" if operation == "black-list" else "pause_view"](api, selected_port)
         return
     p = selected_port or integer(api, "本机监听端口（请核对，尤其是 SSH 端口）", 1, 65535)
     env = {"PORT": p, "P": p}
