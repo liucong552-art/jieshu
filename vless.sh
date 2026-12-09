@@ -157,46 +157,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-check_supported_os
-need_basic_tools
-install_defaults
-
-PORT_TOOL=/usr/local/lib/jieshu-portstate.py
-PORT_TOOL_HASH="bf7ab2fe681ecbc1cb3383d21b4f049dd4cc1f4f9981b59b21ee1b4cc05e7cc5"
-if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$PORT_TOOL" | sha256sum -c --status; then
-  source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-  install -d -m 0755 /usr/local/lib
-  port_stage="$(mktemp /usr/local/lib/.jieshu-portstate.XXXXXXXX)"
-  if [[ -f "$source_dir/jieshu-portstate.py" ]]; then
-    cp -- "$source_dir/jieshu-portstate.py" "$port_stage"
-  elif ! curl --proto '=https' -fsSL --retry 3 --max-time 30 \
-       https://raw.githubusercontent.com/liucong552-art/jieshu/main/jieshu-portstate.py -o "$port_stage"; then
-    rm -f -- "$port_stage"
-    die "无法下载端口管理工具"
-  fi
-  if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$port_stage" | sha256sum -c --status; then
-    rm -f -- "$port_stage"
-    die "端口管理工具与安装器版本不匹配"
-  fi
-  chmod 0755 "$port_stage"
-  mv -f -- "$port_stage" "$PORT_TOOL"
-fi
-
-install -d -m 755 /run/lock
-exec 9>/run/lock/vless-reality-bundle-install.lock
-flock -w 300 9 || die "VLESS 安装锁繁忙"
-
-BUNDLE_TX_DIR="$(mktemp -d /root/.vless-bundle-transaction.XXXXXX)"
-for bundle_path in "$BUNDLE_MAIN" "$BUNDLE_AUDIT"; do
-  if [[ -e "$bundle_path" || -L "$bundle_path" ]]; then
-    cp -a -- "$bundle_path" "${BUNDLE_TX_DIR}/$(basename "$bundle_path").old"
-  fi
-done
-BUNDLE_MAIN_TMP="${BUNDLE_TX_DIR}/onekey_reality_ipv4.sh.new"
-BUNDLE_AUDIT_TMP="${BUNDLE_TX_DIR}/vless_temp_audit_ipv4_all.sh.new"
-BUNDLE_TX_ACTIVE=1
-
-cat >"$BUNDLE_MAIN_TMP" <<'__FINAL_MAIN__'
+write_main_installer() {
+cat >"$1" <<'__FINAL_MAIN__'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
@@ -599,7 +561,7 @@ xray_release_archive_is_valid() {
 }
 
 prefetch_xray_release() {
-  local version asset release_dir base_url zip_file dgst_file
+  local version asset release_dir base_url zip_file dgst_file http_status
   version="$(xray_resolve_release_version)"
   asset="$(xray_release_asset_name)"
   release_dir="${XRAY_CACHE_DIR}/${version}"
@@ -613,14 +575,17 @@ prefetch_xray_release() {
   else
     rm -f "${zip_file}.tmp" "${dgst_file}.tmp"
     echo "⬇ 下载 Xray-core 官方 Release: ${version}/${asset}"
-    if ! curl4 -L "${base_url}/${asset}" -o "${zip_file}.tmp"; then
+    if ! http_status="$(curl4 -L "${base_url}/${asset}" -o "${zip_file}.tmp" -w '%{http_code}')"; then
       rm -f "${zip_file}.tmp"
-      die "下载 Xray 压缩包失败"
+      if [[ "$http_status" == 404 ]]; then
+        die "Xray 版本 ${version} 不存在或没有发布 ${asset}（HTTP 404）"
+      fi
+      die "下载 Xray ${version} 压缩包失败"
     fi
     echo "⬇ 下载官方校验文件: ${asset}.dgst"
     if ! curl4 -L "${base_url}/${asset}.dgst" -o "${dgst_file}.tmp"; then
       rm -f "${zip_file}.tmp" "${dgst_file}.tmp"
-      die "下载 Xray 校验文件失败"
+      die "下载 Xray ${version} 校验文件失败"
     fi
     # Verify the temporary pair before publishing either cache file.  A bad
     # digest, truncated download, pin mismatch or signal therefore cannot
@@ -1069,12 +1034,19 @@ main() {
   check_supported_os
   acquire_main_lock
   need_basic_tools
-  local setup_domain=""
+  local setup_domain="" setup_version=""
   if [[ "${1:-}" == "--setup-domain" ]]; then
-    [[ $# == 2 ]] || die "用法：--setup-domain 公网域名"
+    if [[ $# == 4 && "$3" == "--xray-version" && "$4" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]; then
+      setup_version="$4"
+    elif [[ $# != 2 ]]; then
+      die "用法：--setup-domain 公网域名 [--xray-version 已解析版本]"
+    fi
     setup_domain="$(normalize_domain "$2")" || die "公网域名无效"
   fi
   load_defaults "$setup_domain"
+  if [[ -n "$setup_version" ]]; then
+    XRAY_VERSION="$setup_version"
+  fi
   ROTATE_CREDENTIALS="${ROTATE_CREDENTIALS:-0}"
   [[ "$ROTATE_CREDENTIALS" == "0" || "$ROTATE_CREDENTIALS" == "1" ]] \
     || die "ROTATE_CREDENTIALS 只能是 0 或 1"
@@ -1172,9 +1144,59 @@ main() {
   echo "   临时 IPv6 节点可通过 IP_VERSION=6 创建。"
 }
 
-main "$@"
+if [[ "${1:-}" == "--resolve-xray-version" ]]; then
+  [[ $# == 1 ]] || die "用法：XRAY_VERSION=版本 bash vless.sh --resolve-xray-version"
+  xray_resolve_release_version
+else
+  main "$@"
+fi
 __FINAL_MAIN__
+}
 
+if [[ "${1:-}" == "--resolve-xray-version" ]]; then
+  exec bash <(write_main_installer /dev/stdout) "$@"
+fi
+
+check_supported_os
+need_basic_tools
+install_defaults
+
+PORT_TOOL=/usr/local/lib/jieshu-portstate.py
+PORT_TOOL_HASH="bf7ab2fe681ecbc1cb3383d21b4f049dd4cc1f4f9981b59b21ee1b4cc05e7cc5"
+if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$PORT_TOOL" | sha256sum -c --status; then
+  source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  install -d -m 0755 /usr/local/lib
+  port_stage="$(mktemp /usr/local/lib/.jieshu-portstate.XXXXXXXX)"
+  if [[ -f "$source_dir/jieshu-portstate.py" ]]; then
+    cp -- "$source_dir/jieshu-portstate.py" "$port_stage"
+  elif ! curl --proto '=https' -fsSL --retry 3 --max-time 30 \
+       https://raw.githubusercontent.com/liucong552-art/jieshu/main/jieshu-portstate.py -o "$port_stage"; then
+    rm -f -- "$port_stage"
+    die "无法下载端口管理工具"
+  fi
+  if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$port_stage" | sha256sum -c --status; then
+    rm -f -- "$port_stage"
+    die "端口管理工具与安装器版本不匹配"
+  fi
+  chmod 0755 "$port_stage"
+  mv -f -- "$port_stage" "$PORT_TOOL"
+fi
+
+install -d -m 755 /run/lock
+exec 9>/run/lock/vless-reality-bundle-install.lock
+flock -w 300 9 || die "VLESS 安装锁繁忙"
+
+BUNDLE_TX_DIR="$(mktemp -d /root/.vless-bundle-transaction.XXXXXX)"
+for bundle_path in "$BUNDLE_MAIN" "$BUNDLE_AUDIT"; do
+  if [[ -e "$bundle_path" || -L "$bundle_path" ]]; then
+    cp -a -- "$bundle_path" "${BUNDLE_TX_DIR}/$(basename "$bundle_path").old"
+  fi
+done
+BUNDLE_MAIN_TMP="${BUNDLE_TX_DIR}/onekey_reality_ipv4.sh.new"
+BUNDLE_AUDIT_TMP="${BUNDLE_TX_DIR}/vless_temp_audit_ipv4_all.sh.new"
+BUNDLE_TX_ACTIVE=1
+
+write_main_installer "$BUNDLE_MAIN_TMP"
 cat >"$BUNDLE_AUDIT_TMP" <<'__FINAL_AUDIT__'
 #!/usr/bin/env bash
 set -Eeuo pipefail

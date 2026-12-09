@@ -2,6 +2,7 @@ import importlib.util
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +50,89 @@ class InstallerTests(unittest.TestCase):
             self.assertNotIn("\n", line)
             self.assertIn(f"/{REF}/jieshu.sh", line)
             self.assertIn(f"--ref {REF} {args[0]} ", line)
+
+    def test_latest_is_resolved_after_domain_and_retained_through_resume_and_finish(self):
+        values = []
+
+        def component(name, plan, **options):
+            values.append((name, plan["domain"], plan["xray_version"]))
+            if len(values) == 1:
+                raise jieshu.Failure("interrupted")
+
+        with patch.object(jieshu, "installed", return_value=False), patch.object(jieshu, "fields", return_value={}), \
+                patch.object(self.app, "script", return_value="v26.4.1") as resolve, \
+                patch.object(self.app, "component", side_effect=component), \
+                patch.object(self.app, "print_nat_line") as first_copy, \
+                patch.object(self.app, "apply_receipt"), patch.object(self.app, "publish"):
+            with patch("builtins.input", side_effect=["vps.example.org", ""]) as prompt:
+                with self.assertRaisesRegex(jieshu.Failure, "interrupted"):
+                    self.app.start(["wg-tools"])
+            self.assertEqual([c.args[0] for c in prompt.call_args_list], [
+                "VLESS 公网域名（请先手工设置 A 记录）: ", "Xray 核心版本（留空安装官方最新版）: "])
+            self.app.resume()
+            plan = jieshu.read(self.app.pending)
+            self.assertTrue(plan["wait_wg"])
+            self.assertEqual(plan["xray_version"], "v26.4.1")
+            first_copy.assert_called_once()
+            public = "A" * 43 + "="
+            (jieshu.WGS / "wg-nat.pub").write_text(public)
+            self.app.finish(SimpleNamespace(vps_key=public, nat_key=public, address="10.66.66.3/24",
+                                            endpoint="-", plan_id=plan["id"]))
+        resolve.assert_called_once_with("vless.sh", "--resolve-xray-version", capture=True,
+                                        env={"XRAY_VERSION": "latest"})
+        self.assertFalse(self.app.pending.exists())
+        self.assertEqual(values[-1], ("wg-tools", "vps.example.org", "v26.4.1"))
+        self.assertTrue(all(version == "v26.4.1" for _, _, version in values))
+
+    def test_explicit_version_is_normalized_before_installation(self):
+        with patch.object(jieshu, "installed", return_value=False), \
+                patch.object(self.app, "script", return_value="v26.3.27") as resolve, \
+                patch.object(self.app, "continue_plan"), patch("builtins.input") as prompt:
+            self.app.start(["vless"], "vps.example.org", {"xray_version": "26.3.27"})
+        prompt.assert_not_called()
+        resolve.assert_called_once_with("vless.sh", "--resolve-xray-version", capture=True,
+                                        env={"XRAY_VERSION": "26.3.27"})
+        self.assertEqual(jieshu.read(self.app.pending)["xray_version"], "v26.3.27")
+
+    def test_invalid_version_does_not_create_a_plan(self):
+        with patch.object(jieshu, "installed", return_value=False), \
+                patch.object(self.app, "script", side_effect=jieshu.Failure("非法 XRAY_VERSION")), \
+                patch.object(self.app, "continue_plan") as install:
+            with self.assertRaisesRegex(jieshu.Failure, "非法 XRAY_VERSION"):
+                self.app.start(["vless"], "vps.example.org", {"xray_version": "bad"})
+        install.assert_not_called()
+        self.assertFalse(self.app.pending.exists())
+
+    def test_existing_vless_does_not_resolve_versions_even_if_requested(self):
+        with patch.object(jieshu, "installed", return_value=True), patch.object(self.app, "script") as resolve, \
+                patch.object(self.app, "continue_plan"), patch("builtins.input") as prompt:
+            self.app.start(["vless"], options={"xray_version": "v1.2.3"}, update=True)
+        self.assertNotIn("xray_version", jieshu.read(self.app.pending))
+        resolve.assert_not_called()
+        prompt.assert_not_called()
+
+    def test_existing_main_updates_tools_without_invoking_the_core_installer(self):
+        jieshu.MAIN.write_text("PORT=443\n")
+        self.app.versions.write_text(json.dumps({"vless": {"fingerprint": "old"}}))
+        with patch.object(jieshu, "installed", return_value=True), patch.object(jieshu, "unit_active", return_value=True), \
+                patch.object(self.app, "script") as script, patch.object(jieshu, "run") as run, \
+                patch.dict(jieshu.COMPONENTS, {"vless": ("VLESS", ("vless.sh",), jieshu.MAIN)}):
+            self.app.component("vless", {"xray_version": "v26.3.27"}, update=True)
+        script.assert_called_once_with("vless.sh", env={"JIESHU_MENU_INSTALL": "1"})
+        run.assert_not_called()
+
+    def test_regular_updates_never_enter_legacy_adoption(self):
+        with patch.object(jieshu, "installed", side_effect=lambda name: name == "vless"), \
+                patch.object(self.app, "legacy_upgrade") as adopt, \
+                patch.object(self.app, "publish") as publish, patch.object(self.app, "start") as start, \
+                patch.object(jieshu, "confirm", return_value=True):
+            self.app.versions.write_text(json.dumps({"vless": {"fingerprint": self.app.fingerprint("vless")}}))
+            self.app.update()
+            publish.assert_called_once_with(replace=True)
+            self.app.versions.write_text(json.dumps({"vless": {"fingerprint": "previous"}}))
+            self.app.update()
+            start.assert_called_once_with(["vless"], update=True)
+        adopt.assert_not_called()
 
     @patch.object(jieshu, "save")
     def test_waiting_for_wg_defers_selected_components(self, save):
