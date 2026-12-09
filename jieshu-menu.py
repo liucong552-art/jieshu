@@ -256,6 +256,8 @@ POLICY = "/usr/local/lib/jieshu-portstate.py"
 
 
 def owned_command(api, port, *args, env=None, owner=None):
+    if args[0] == "portbw" and Path("/usr/local/sbin/portbw").resolve() == Path("/usr/local/lib/portbw/portbw.py"):
+        raise api.Failure("旧版常驻 portbw 只支持独立端口策略，请使用其独立命令管理。")
     owner = owner or api.run(POLICY, "identity", port, capture=True)
     api.run(POLICY, "manage", port, owner, *args, env=env)
 

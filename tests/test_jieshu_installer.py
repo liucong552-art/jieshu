@@ -33,6 +33,15 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.app.plan(("wg-tools", "vless-traffic", "socks5-traffic")),
                          ["vless", "wg-vps", "wg-tools", "socks5", "vless-traffic", "socks5-traffic"])
 
+    def test_legacy_payloads_include_node_code_and_exclude_business_data(self):
+        payloads = jieshu.legacy_payloads(ROOT)
+        self.assertEqual(set(payloads), {"vless", "wg-vps", "wg-tools"})
+        self.assertEqual(payloads["wg-vps"][jieshu.BIN / "jieshu-wg"], (ROOT / "wg-reconcile.py").read_bytes())
+        self.assertEqual(payloads["vless"][Path("/usr/local/lib/jieshu-portstate.py")],
+                         (ROOT / "jieshu-portstate.py").read_bytes())
+        paths = set().union(*(files.keys() for files in payloads.values()))
+        self.assertFalse(any(path.is_relative_to(jieshu.VLESS_STATE) or path.name == "xray" for path in paths))
+
     def test_bootstrap_pins_both_copy_lines(self):
         for args in [("enroll", "id", "public-key", "-", 51820),
                      ("finish", "id", "public-key", "nat-key", "10.66.66.3/24", "-")]:

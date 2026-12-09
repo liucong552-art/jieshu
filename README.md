@@ -4,7 +4,7 @@
 
 ## 新机安装和管理
 
-**适用范围**　组合安装器面向全新 Debian / Ubuntu 服务器。通过此入口部署后，可继续使用 `jieshu` 补装、管理和更新组件。已有旧环境请按[独立组件文档](docs/cli.md#setup-install)维护，组合安装器不提供旧版迁移或接管。
+**适用范围**　组合安装器面向全新 Debian / Ubuntu 服务器。通过此入口部署后，可继续使用 `jieshu` 补装、管理和更新组件。已验证的旧版 VLESS 与默认 WG-NAT VPS 可走[旧版节点接管入口](docs/jieshu.md#接管旧版独立-vless-和-wg-nat-vps)。其他独立环境请参阅[独立组件文档](docs/cli.md#setup-install)。
 
 首次安装请以 root 登录新服务器，原样执行下面一行。安装器会补齐所需依赖，并为本轮部署固定一个 Git 提交。
 
