@@ -771,6 +771,13 @@ def render(nodes):
         print(note)
 
 
+def reset_before_expiry(node):
+    reset, expires = node["reset"], node["expires"]
+    if reset and expires and reset >= expires:
+        return None
+    return reset
+
+
 def reset_view(api, sort, select_port):
     port = select_port() if sort == "selected" else None
     if sort == "selected" and not port:
@@ -778,11 +785,12 @@ def reset_view(api, sort, select_port):
     now = int(time.time())
     rows = []
     nodes = sorted(reset_records(api), key=lambda n: (
-        (n["reset"] or 10**15, int(n["port"])) if sort == "reset" else (int(n["port"]),)))
+        (reset_before_expiry(n) or 10**15, int(n["port"])) if sort == "reset" else (int(n["port"]),)))
     for n in nodes:
         if port and n["port"] != port:
             continue
         reset, interval = n["reset"], n["interval"]
+        scheduled = reset_before_expiry(n)
         # Legacy VLESS cycles start at quota creation. Renewal preserves existing cycles
         # and uses node creation when it enables a cycle for the first time.
         anchors = (n["created"], n.get("quota_created"))
@@ -791,10 +799,10 @@ def reset_view(api, sort, select_port):
                                          for anchor in anchors)))
         status = ("清理中" if n["deleting"] else "已到期" if n["expires"] and n["expires"] <= now
                   else "配置异常" if invalid or n["pending"] else "不限量" if n["quota"] is None
-                  else "未启用" if not reset else "到期前无下次重置" if n["expires"] and reset >= n["expires"]
+                  else "未启用" if not reset else "到期前无下次重置" if not scheduled
                   else "到点待执行" if reset <= now else "等待重置")
         rows.append((n["port"], n["label"], "30天" if interval == D30 else "—",
-                     timestamp(reset), countdown(reset-now) if reset else "—", status))
+                     timestamp(scheduled), countdown(scheduled-now) if scheduled else "—", status))
     render_table(("端口", "类型", "重置周期", "下次重置（北京时间）", "距下次重置", "重置状态"), rows, right=(0,))
     if not rows:
         print(f"未找到端口 {port}。" if port else "当前没有节点。")

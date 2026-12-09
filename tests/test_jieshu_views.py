@@ -254,6 +254,23 @@ class ViewTests(unittest.TestCase):
                     rendered = self.capture(lambda: VIEWS["reset_view"](api, "selected", lambda: "40101"))
                 self.assertIn(expected, rendered)
 
+    def test_reset_table_hides_deadlines_at_or_after_expiry(self):
+        step = VIEWS["D30"]
+        valid = dict(port="40020", label="VLESS", quota=1000, pending=False, deleting=False,
+                     created=200, reset=200 + step, interval=step, expires=200 + step + 1)
+        at_expiry = dict(valid, port="40010", created=100, reset=100 + step, expires=100 + step)
+        after_expiry = dict(at_expiry, port="40011", expires=at_expiry["expires"] - 1)
+        records = [at_expiry, after_expiry, valid]
+        with patch.dict(VIEWS["reset_view"].__globals__, {"reset_records": lambda _: records}), \
+                patch.object(VIEWS["time"], "time", return_value=300):
+            rendered = self.capture(lambda: VIEWS["reset_view"](None, "reset", lambda: None))
+        rows = [tuple(cell.strip() for cell in line[1:-1].split("│"))
+                for line in rendered.splitlines() if re.match(r"^┃ *[0-9]", line)]
+        self.assertEqual([row[0] for row in rows], ["40020", "40010", "40011"])
+        self.assertEqual(rows[0][3:], (VIEWS["timestamp"](valid["reset"]), "29天23时", "等待重置"))
+        for row in rows[1:]:
+            self.assertEqual(row[2:], ("30天", "—", "—", "到期前无下次重置"))
+
     def test_rule_snapshot_keeps_table_declaration_and_rejects_other_families(self):
         nftables = [
             {"table": {"family": "inet", "name": "s5m_ip"}},
