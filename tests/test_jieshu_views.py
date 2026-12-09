@@ -228,6 +228,32 @@ class ViewTests(unittest.TestCase):
         for value in ("下次重置（北京时间）", "等待重置", "不限量", "配置异常"):
             self.assertIn(value, rendered)
 
+    def test_vless_reset_table_accepts_historical_and_renewal_anchors(self):
+        created = 1794899401
+        quota_created = created + 1
+        step = VIEWS["D30"]
+        meta = {"CREATE_EPOCH": str(created), "EXPIRE_EPOCH": str(created + 3 * step), "LANDING": "nat"}
+        quota = {"ORIGINAL_LIMIT_BYTES": "53687091200", "CREATED_EPOCH": str(quota_created),
+                 "RESET_INTERVAL_SECONDS": str(step), "REBUILD_PENDING": "0"}
+        cases = (
+            ("historical quota", quota_created + step, quota, "等待重置"),
+            ("historical quota after reset", quota_created + 2 * step, quota, "等待重置"),
+            ("renewal starts a cycle at node creation", created + step, quota, "等待重置"),
+            ("misaligned with both anchors", quota_created + step + 1, quota, "配置异常"),
+            ("deadline at the anchor", quota_created, quota, "配置异常"),
+            ("missing deadline", 0, quota, "配置异常"),
+            ("wrong interval", quota_created + step, dict(quota, RESET_INTERVAL_SECONDS="86400"), "配置异常"),
+            ("interrupted rebuild", quota_created + step, dict(quota, REBUILD_PENDING="1"), "配置异常"),
+        )
+        api = SimpleNamespace(installed=lambda _: False)
+        for name, reset, data, expected in cases:
+            with self.subTest(case=name):
+                record = ("node", False, "40101", meta, dict(data, NEXT_RESET_EPOCH=str(reset)))
+                with patch.dict(VIEWS["reset_view"].__globals__, {"vless_records": lambda _: [record]}), \
+                        patch.object(VIEWS["time"], "time", return_value=created + 100):
+                    rendered = self.capture(lambda: VIEWS["reset_view"](api, "selected", lambda: "40101"))
+                self.assertIn(expected, rendered)
+
     def test_rule_snapshot_keeps_table_declaration_and_rejects_other_families(self):
         nftables = [
             {"table": {"family": "inet", "name": "s5m_ip"}},

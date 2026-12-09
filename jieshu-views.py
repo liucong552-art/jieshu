@@ -137,6 +137,7 @@ def reset_records(api):
         yield dict(port=port, label="WG-NAT" if meta.get("LANDING") == "nat" else "VLESS",
                    quota=total, pending=pending or bool(integer(meta.get("RENEW_EXPIRE_EPOCH"))),
                    created=integer(meta.get("CREATE_EPOCH")), expires=None if main else integer(meta.get("EXPIRE_EPOCH")),
+                   quota_created=integer(quota.get("CREATED_EPOCH")),
                    deleting=meta.get("DELETE_PENDING") == "1",
                    interval=integer(quota.get("RESET_INTERVAL_SECONDS") or 0),
                    reset=integer(quota.get("NEXT_RESET_EPOCH") or 0))
@@ -781,9 +782,13 @@ def reset_view(api, sort, select_port):
     for n in nodes:
         if port and n["port"] != port:
             continue
-        reset, interval, created = n["reset"], n["interval"], n["created"]
+        reset, interval = n["reset"], n["interval"]
+        # Legacy VLESS cycles start at quota creation. Renewal preserves existing cycles
+        # and uses node creation when it enables a cycle for the first time.
+        anchors = (n["created"], n.get("quota_created"))
         invalid = (reset is None or interval not in (0, D30) or bool(reset) != bool(interval)
-                   or (reset and (not created or reset <= created or (reset - created) % D30)))
+                   or (reset and not any(anchor and reset > anchor and (reset - anchor) % D30 == 0
+                                         for anchor in anchors)))
         status = ("清理中" if n["deleting"] else "已到期" if n["expires"] and n["expires"] <= now
                   else "配置异常" if invalid or n["pending"] else "不限量" if n["quota"] is None
                   else "未启用" if not reset else "到期前无下次重置" if n["expires"] and reset >= n["expires"]
