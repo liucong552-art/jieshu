@@ -538,8 +538,7 @@ def node_action(app, api, node):
         if socks:
             execute("socks5", "ip-show", name)
         else:
-            execute("bash", "-c", 'source /usr/local/lib/vless-reality/iplimit-lib.sh; vr_il_active_ips "$1"',
-                    "jieshu", p)
+            runpy.run_path(str(app.source / "jieshu-views.py"))["vless_ip_view"](api, node)
     elif action == "ip-set":
         limit = integer(api, "最大来源 IP 数量", 1)
         sticky = integer(api, "占位秒数", 1, default="120")

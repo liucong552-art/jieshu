@@ -607,6 +607,37 @@ def blacklist_view(api, port=None, *, directory=Path("/etc")):
     render_firewall(("端口", "协议", "来源地址", "类型", "状态", "开机恢复"), rows, port)
 
 
+def vless_ip_view(api, node):
+    port = node["port"]
+    result = api.run("bash", "-c", """
+source /usr/local/lib/vless-reality/iplimit-lib.sh || exit
+vr_il_lock
+state="$(vr_il_state "$1")"
+if [[ "$state" == active ]]; then
+    limit="$(vr_meta_get "$(vr_iplimit_meta_file "$1")" IP_LIMIT)"
+    ips="$(vr_il_active_ips "$1")"
+    printf 'active|%s|%s\n' "$limit" "$ips"
+else
+    printf '%s\n' "$state"
+fi
+""", "jieshu", port, capture=True, check=False, timeout=35)
+    if result.returncode:
+        raise api.Failure(f"端口 {port} 无法读取 IP 限制或占位状态。")
+
+    state, *data = result.stdout.strip().split("|")
+    if state == "none":
+        if node["main"] or integer(api.fields(VLESS / "temp" / f"{node['id']}.env").get("IP_LIMIT") or 0) == 0:
+            print(f"端口 {port} 未启用 IP 限制。")
+            return
+    if state != "active" or len(data) != 2 or not (limit := integer(data[0])):
+        raise api.Failure(f"端口 {port} 的 IP 限制配置或防护状态异常。")
+    ips = data[1].split()
+    summary = f"端口 {port} 已启用 IP 限制，占位 {len(ips)}/{limit}"
+    print(summary if ips else summary + "，当前无占位。")
+    for address in ips:
+        print(address)
+
+
 def tcp_connections(report, port):
     rows = [tuple(fields[-4:]) for line in report.splitlines()
             if len(fields := line.split()) >= 4]

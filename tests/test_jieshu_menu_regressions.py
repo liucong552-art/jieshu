@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,30 @@ MENU = runpy.run_path(str(Path(__file__).resolve().parents[1] / "jieshu-menu.py"
 
 
 class MenuTests(unittest.TestCase):
+    def test_vless_ip_query_distinguishes_disabled_empty_active_and_failed(self):
+        app = SimpleNamespace(source=Path(__file__).resolve().parents[1])
+        node = dict(port="40021", id="vless-temp-test", kind="vless", main=False)
+        cases = (
+            ("none\n", 0, "0", "未启用 IP 限制"),
+            ("none\n", 0, "3", "IP 限制配置或防护状态异常"),
+            ("active|3|\n", 0, "3", "占位 0/3，当前无占位"),
+            ("active|3|192.0.2.11 192.0.2.12\n", 0, "3", "占位 2/3\n192.0.2.11\n192.0.2.12"),
+            ("stale\n", 0, "3", "IP 限制配置或防护状态异常"),
+            ("", 1, "3", "无法读取 IP 限制或占位状态"),
+        )
+        for stdout, returncode, expected_limit, message in cases:
+            with self.subTest(message=message):
+                api = SimpleNamespace(installed=lambda _: False, Failure=RuntimeError,
+                                      fields=lambda _: {"IP_LIMIT": expected_limit},
+                                      run=Mock(return_value=SimpleNamespace(stdout=stdout, returncode=returncode)))
+                printed = io.StringIO()
+                with patch.dict(MENU["node_action"].__globals__, {"choose": Mock(side_effect=["ips", None])}), \
+                        redirect_stdout(printed):
+                    MENU["manage_node"](app, api, node)
+                self.assertIn(message, printed.getvalue())
+                self.assertEqual(api.run.call_args.args[-1], node["port"])
+                self.assertIs(api.run.call_args.kwargs["capture"], True)
+
     def test_action_failure_stays_in_submenu_and_zero_returns_to_parent(self):
         api = SimpleNamespace(Failure=ValueError)
         handle = Mock(side_effect=[ValueError("测试失败"), None])
