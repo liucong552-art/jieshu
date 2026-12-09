@@ -15,6 +15,24 @@ MENU = runpy.run_path(str(Path(__file__).resolve().parents[1] / "jieshu-menu.py"
 
 
 class MenuTests(unittest.TestCase):
+    def test_overview_keeps_filters_and_sort_after_audit_and_invalid_port(self):
+        nodes = [dict(port="40010", ttl=30, left=0), dict(port="40021", ttl=20, left=0),
+                 dict(port="40101", ttl=10, left=500)]
+        render = Mock()
+        views = {"snapshot": Mock(return_value=(0, nodes)), "render": render}
+        api = SimpleNamespace(Failure=ValueError, installed=lambda name: name == "vless",
+                              run=Mock(return_value=SimpleNamespace(returncode=0)))
+        printed = io.StringIO()
+        answers = ["f", "3", "s", "2", "d", "", "abc", "0"]
+        with redirect_stdout(printed), patch("builtins.input", side_effect=answers) as menu_input:
+            MENU["overview"](api, None, views)
+        self.assertIn(call("按回车返回节点总览。"), menu_input.call_args_list)
+        self.assertIn("请输入 1 到 65535 的端口号", printed.getvalue())
+        self.assertEqual([item.args[0] for item in render.call_args_list], [
+            nodes, nodes[:2], [nodes[1], nodes[0]], [nodes[1], nodes[0]], [nodes[1], nodes[0]],
+        ])
+        api.run.assert_called_once_with("vless_audit.sh", check=False)
+
     def test_vless_ip_query_distinguishes_disabled_empty_active_and_failed(self):
         app = SimpleNamespace(source=Path(__file__).resolve().parents[1])
         node = dict(port="40021", id="vless-temp-test", kind="vless", main=False)
