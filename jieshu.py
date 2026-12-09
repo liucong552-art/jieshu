@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Local release selection and component orchestration for jieshu."""
 import argparse
+import ast
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -22,7 +23,10 @@ ROOT = Path("/usr/local/lib/jieshu")
 STATE = Path("/var/lib/jieshu")
 BIN = Path("/usr/local/sbin")
 WGS = Path("/etc/wireguard")
-MAIN = Path("/var/lib/vless-reality/main/main.env")
+VLESS_STATE = Path("/var/lib/vless-reality")
+MAIN = VLESS_STATE / "main/main.env"
+SYSTEMD = Path("/etc/systemd/system")
+LEGACY_VLESS_AUDIT = "8a4cfa521b24e68dfb0d7cf4bda8f808d16326ba8785312a65fe3fcd3a3cd4b4"
 REPO = "https://raw.githubusercontent.com/liucong552-art/jieshu"
 ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
        "HOME": "/root", "LANG": "C.UTF-8", "TERM": os.getenv("TERM", "dumb")}
@@ -176,6 +180,80 @@ def bootstrap_line(ref, *args):
             'if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt; then '
             'apt-get update && apt-get install -y ca-certificates curl; fi; '
             f'curl --proto \'=https\' -fsSL --retry 3 {url} -o "$f"; bash "$f" {arguments} )')
+
+
+def shell_payload(text, delimiter):
+    # Use the same literal payloads as the component installers, without
+    # executing their host provisioning or rebuilding live rules.
+    matches = re.findall(rf"(?ms)^cat [^\n]+<<'{re.escape(delimiter)}'\n(.*?)^{re.escape(delimiter)}$", text)
+    if len(matches) != 1:
+        raise Failure(f"找不到唯一的发布内容：{delimiter}")
+    return matches[0].encode()
+
+
+def legacy_payloads(source):
+    vless = (source / "vless.sh").read_text(encoding="utf-8")
+    audit = shell_payload(vless, "__FINAL_AUDIT__")
+    vless_files = {
+        Path("/root/onekey_reality_ipv4.sh"): shell_payload(vless, "__FINAL_MAIN__"),
+        Path("/root/vless_temp_audit_ipv4_all.sh"): audit,
+        Path("/usr/local/lib/jieshu-portstate.py"): (source / "jieshu-portstate.py").read_bytes(),
+    }
+    paths = (BIN, SYSTEMD, Path("/usr/local/lib/vless-reality"), Path("/etc/tmpfiles.d"))
+    audit_text = audit.decode()
+    for path, delimiter in re.findall(r"(?m)^cat >'(/[^']+)' <<'([^']+)'$", audit_text):
+        target = Path(path)
+        if target.parent not in paths:
+            raise Failure(f"VLESS 发布内容包含未知目标：{target}")
+        vless_files[target] = shell_payload(audit_text, delimiter)
+    required = ("vless_run_temp.sh", "vless_cleanup_one.sh", "vless_restore_all.sh", "vless_managed_watchdog.sh",
+                "pq_save_state.sh", "iplimit_restore_all.sh")
+    if not all(BIN / name in vless_files for name in required):
+        raise Failure("发布内容缺少现有节点需要的生命周期脚本。")
+    wg = (source / "vpswg.sh").read_text(encoding="utf-8")
+    nat = (source / "natjichang.sh").read_text(encoding="utf-8")
+    reconciler = (source / "wg-reconcile.py").read_bytes()
+    installer = next((node for node in ast.parse(reconciler).body
+                      if isinstance(node, ast.FunctionDef) and node.name == "install"), None)
+    if installer is None:
+        raise Failure("发布内容缺少 WireGuard 组件安装入口。")
+    units = {node.targets[0].id: ast.literal_eval(node.value).encode()
+             for node in installer.body if isinstance(node, ast.Assign)
+             and isinstance(node.targets[0], ast.Name) and node.targets[0].id in {"service", "timer"}}
+    if units.keys() != {"service", "timer"}:
+        raise Failure("发布内容缺少 WireGuard 恢复单元。")
+    return {
+        "vless": vless_files,
+        "wg-vps": {
+            BIN / "wg_nat_guard.sh": shell_payload(wg, "WG_NAT_GUARD"),
+            BIN / "wg_nat_set_peer.sh": shell_payload(wg, "SH_SET_PEER"),
+            BIN / "wg_nat_healthcheck.sh": shell_payload(wg, "SH_HEALTH"),
+            SYSTEMD / "wg-nat-guard@.service": shell_payload(wg, "WG_GUARD_SERVICE"),
+            SYSTEMD / "wg-nat-guard@.timer": shell_payload(wg, "WG_GUARD_TIMER"),
+            **{SYSTEMD / f"jieshu-wg-reconcile@.{name}": data for name, data in units.items()},
+            BIN / "jieshu-wg": reconciler,
+        },
+        "wg-tools": {
+            BIN / "vless_nat_preflight.sh": shell_payload(nat, "NAT_PREFLIGHT"),
+            BIN / "vless_mktemp_nat.sh": shell_payload(nat, "__NAT_MKTEMP_FINAL__"),
+        },
+    }
+
+
+def legacy_mode(path):
+    executable = path.parent in (BIN, Path("/root")) or path.name in ("render_table.py", "jieshu-portstate.py")
+    return 0o755 if executable else 0o644
+
+
+@contextmanager
+def legacy_vless_locks():
+    # Follow the existing installer order for node data, quota, and IP slots.
+    runtime = Path("/run/vless-reality")
+    with (runtime / "temp.lock").open("a") as temp, (runtime / "portquota.lock").open("a") as quota, \
+         (runtime / "iplimit.lock").open("a") as iplimit:
+        for lock in (temp, quota, iplimit):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 class Deployment:
@@ -464,6 +542,8 @@ class Deployment:
                 unit = {"vless": "xray.service", "nat": "wg-quick@wg-exit.service",
                         "wg-vps": "wg-quick@wg-nat.service", "vless-traffic": "vless-traffic.timer",
                         "socks5-traffic": "socks5-traffic.timer", "portbw": "portbw-tbf.service"}.get(name)
+                if name == "portbw" and (BIN / "portbw").resolve() == Path("/usr/local/lib/portbw/portbw.py"):
+                    unit = "portbw-watch.service"
                 status = ("运行中" if unit_active(unit) else "未运行或待配置") if unit else "已安装"
                 rows.append((label, status, revision or "独立安装"))
         if render:
@@ -478,9 +558,104 @@ class Deployment:
             print(f"  有待续办计划  {pending['ref'][:12]}  "
                   + ("等待 WG 回填" if pending["wait_wg"] else "可继续安装"))
 
+    def legacy_backup(self, artifacts):
+        parent = STATE / "legacy-backups"
+        parent.mkdir(mode=0o700, exist_ok=True)
+        backup = parent / self.ref
+        if not backup.exists():
+            staging = Path(tempfile.mkdtemp(prefix=".backup.", dir=parent))
+            paths = {
+                WGS, SYSTEMD, VLESS_STATE, Path("/etc/default/vless-reality"), Path("/usr/local/etc/xray"),
+                Path("/root/vless_reality_vision_url.txt"), *artifacts,
+            }
+            stored = sorted(str(path).lstrip("/") for path in paths if path.exists() and path.parent != SYSTEMD)
+            run("tar", "--acls", "--xattrs", "-cpf", staging / "before.tar", "-C", "/", *stored,
+                capture=True, timeout=120)
+            run("tar", "-tf", staging / "before.tar", capture=True, timeout=30)
+            with (staging / "before.tar").open("rb") as archive:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            atomic(staging / "before.tar.sha256", f"{digest.hexdigest()}  before.tar\n".encode())
+            save(staging / "components.json", read(self.versions))
+            save(staging / "new-paths.json", [str(path) for path in artifacts if not path.exists()])
+            os.rename(staging, backup)
+        print(f"升级前备份：{backup}", flush=True)
+
+    def legacy_upgrade(self, *, check=False, publish=True):
+        try:
+            with deployment_lock():
+                return self.legacy_upgrade_locked(check=check, publish=publish)
+        except BlockingIOError:
+            raise Failure("节点或配额正在修改，请重试原命令。") from None
+
+    def legacy_upgrade_locked(self, *, check, publish):
+        txn = STATE / "legacy-pending.json"
+        old = read(self.versions)
+        adopted = old.get("_legacy") == {"profile": "vless-wg-vps"}
+        if self.pending.exists() or (old and not adopted):
+            raise Failure("已有其他组合部署或待办计划，无法接管。")
+        if txn.exists() and read(txn).get("ref") != self.ref:
+            raise Failure("上一次旧版升级未完成，请用相同提交续办。")
+        if not all(installed(name) for name in ("vless", "wg-vps", "wg-tools")) or not unit_active("xray.service"):
+            raise Failure("接管需要正在运行的独立 VLESS 和默认 wg-nat VPS 模块。")
+        if not adopted and any(installed(name) for name in ("nat", "socks5")):
+            raise Failure("本入口未验证独立 NAT 出口或 SOCKS5 混合环境。")
+        if not all((WGS / f"wg-nat.{ext}").is_file() for ext in ("env", "conf", "key")):
+            raise Failure("缺少旧版 wg-nat VPS 配置。")
+        groups = legacy_payloads(self.source)
+        artifacts = {path: data for group in groups.values() for path, data in group.items()}
+        audit = Path("/root/vless_temp_audit_ipv4_all.sh")
+        if not adopted and not txn.exists() and (not audit.is_file() or
+                hashlib.sha256(audit.read_bytes()).hexdigest() not in
+                (LEGACY_VLESS_AUDIT, hashlib.sha256(artifacts[audit]).hexdigest())):
+            raise Failure("现有 VLESS 模块不属于已验证的旧版发布。")
+        for path in artifacts:
+            if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_uid != 0)):
+                raise Failure(f"升级目标归属不明确：{path}")
+        nodes = [fields(path) for path in (MAIN, *(VLESS_STATE / "temp").glob("*.env"))]
+        ports = [port(node.get("PORT", "")) for node in nodes]
+        if len(set(ports)) != len(ports) or any(node.get("DELETE_PENDING") == "1" for node in nodes):
+            raise Failure("存在端口冲突或未完成的节点删除，请先处理。")
+        run("python3", "-I", self.source / "wg-reconcile.py", "migrate", "wg-nat", "vps", "--observe", timeout=30)
+        changed = [path for path, data in artifacts.items()
+                   if not path.is_file() or path.read_bytes() != data
+                   or (legacy_mode(path) == 0o755 and not os.access(path, os.X_OK))]
+        print(f"已核对 {len(nodes)} 个节点；需要同步 {len(changed)} 个代码或单元文件。", flush=True)
+        if check:
+            return
+        if changed or not adopted or txn.exists():
+            with legacy_vless_locks():
+                self.legacy_backup(artifacts)
+                save(txn, {"ref": self.ref})
+                for path in changed:
+                    atomic(path, artifacts[path], legacy_mode(path))
+            run("systemctl", "daemon-reload", timeout=30)
+            if not (WGS / "wg-nat.jieshu/state.json").is_file():
+                run(BIN / "jieshu-wg", "migrate", "wg-nat", "vps", timeout=75)
+            elif not unit_active("jieshu-wg-reconcile@wg-nat.timer"):
+                run("systemctl", "enable", "--now", "jieshu-wg-reconcile@wg-nat.timer", timeout=30)
+        if not unit_active("jieshu-wg-reconcile@wg-nat.timer"):
+            raise Failure("WireGuard 开机恢复定时器未运行，请使用原提交续办。")
+        for name, group in groups.items():
+            if any(path.read_bytes() != data for path, data in group.items()):
+                raise Failure(f"同步后的组件与固定版本不一致：{name}")
+            old[name] = {
+                "sha": self.ref, "fingerprint": self.fingerprint(name),
+                "files": {str(path): hashlib.sha256(data).hexdigest() for path, data in group.items()},
+            }
+        old["_legacy"] = {"profile": "vless-wg-vps"}
+        save(self.versions, old)
+        if publish:
+            self.publish(replace=True)
+        txn.unlink(missing_ok=True)
+        print(f"旧版节点管理代码已逐项校验：{self.ref}", flush=True)
+        return set(groups)
+
     def update(self):
         owned = read(self.versions)
-        selected = [name for name in COMPONENTS if installed(name) and name in owned]
+        migrated = self.legacy_upgrade(publish=False) if owned.get("_legacy") else set()
+        selected = [name for name in COMPONENTS if installed(name) and name in owned and name not in migrated]
         changed = [name for name in selected if owned[name]["fingerprint"] != self.fingerprint(name)]
         if self.pending.exists():
             raise Failure("请先完成或取消待办计划。")
@@ -513,6 +688,8 @@ def main():
     sub.add_parser("resume")
     sub.add_parser("update")
     sub.add_parser("update-plan", help=argparse.SUPPRESS)
+    legacy = sub.add_parser("legacy-upgrade", help="核验并接管受支持的旧版独立 VLESS VPS")
+    legacy.add_argument("--check", action="store_true")
     setup = sub.add_parser("setup")
     setup.add_argument("components", nargs="+", choices=list(COMPONENTS))
     setup.add_argument("--domain", default="")
@@ -542,6 +719,9 @@ def main():
     app = Deployment()
     if app.source.parent != ROOT / "releases" or not re.fullmatch(r"[0-9a-f]{40}", app.ref):
         raise Failure("请从 jieshu.sh 启动已固定版本的发布包。")
+    if args.action == "legacy-upgrade":
+        app.legacy_upgrade(check=args.check)
+        return
     app.publish()
     if args.action == "status":
         app.status()
