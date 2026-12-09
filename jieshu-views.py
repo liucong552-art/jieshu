@@ -115,6 +115,22 @@ def vless_quota(meta, quota):
     return total, invalid or quota.get("REBUILD_PENDING") == "1"
 
 
+def vless_native_usage(api, port, total):
+    try:
+        result = api.run("bash", "-c", 'source /usr/local/lib/vless-reality/quota-lib.sh && vr_pq_snapshot "$1"',
+                         "jieshu-quota", port, capture=True, check=False, timeout=45)
+    except (api.Failure, OSError, subprocess.SubprocessError):
+        return None, None
+    fields = result.stdout.strip().split("|")
+    if result.returncode or len(fields) != 4 or fields[0] not in ("active", "exhausted"):
+        return None, None
+    reported_total, used, left = map(integer, fields[1:])
+    if (reported_total != total or used is None or left is None or used + left != total
+            or (fields[0] == "exhausted") != (left == 0)):
+        return None, None
+    return used, left
+
+
 def reset_records(api):
     for _, main, port, meta, quota in vless_records(api):
         total, pending = vless_quota(meta, quota)
@@ -188,14 +204,18 @@ def snapshot(api, *, check_wg=True):
         expire = None if main else integer(meta.get("EXPIRE_EPOCH"))
         total, pending = vless_quota(meta, q)
         used = left = None
-        if total and q and kernel is not None and not pending:
-            try:
-                saved = int(q["SAVED_USED_BYTES"])
-                quota_api["state"](p, total, saved, kernel)
-                used = min(total, saved + quota_api["live"](p, kernel))
-                left = total - used
-            except (ValueError, KeyError, TypeError):
-                pass
+        if total and q and not pending:
+            if kernel is not None:
+                try:
+                    saved = int(q["SAVED_USED_BYTES"])
+                    quota_api["state"](p, total, saved, kernel)
+                    used = min(total, saved + quota_api["live"](p, kernel))
+                    left = total - used
+                except (ValueError, KeyError, TypeError):
+                    pass
+            if left is None:
+                # A saved exhausted quota can retain only the two drop rules.
+                used, left = vless_native_usage(api, p, total)
         ip_policy = api.fields(VLESS / "iplimit" / f"{p}.env")
         iplimit = integer(ip_policy.get("IP_LIMIT", meta.get("IP_LIMIT", "0")))
         family = ip_policy.get("IP_VERSION", meta.get("IP_VERSION", "4"))
