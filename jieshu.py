@@ -44,6 +44,7 @@ COMPONENTS = {
 }
 DEPENDENCIES = {"wg-vps": ("vless",), "wg-tools": ("wg-vps",), "vless-abuse": ("vless",),
                 "vless-traffic": ("vless",), "socks5-traffic": ("socks5",)}
+XRAY_RELEASE = re.compile(r"v[0-9][A-Za-z0-9._-]*")
 
 
 class Failure(Exception):
@@ -322,14 +323,19 @@ class Deployment:
         print(f"\n—— 安装或更新 {label} ——", flush=True)
         settings = old.get("options", {}).copy()
         if name == "vless":
+            setup_main = not MAIN.is_file()
+            version = options.get("xray_version") or ""
+            if setup_main and (update or not XRAY_RELEASE.fullmatch(version)):
+                raise Failure("首次 VLESS 安装缺少已固定的 Xray 版本，请核对主节点状态及安装计划。")
             common = read(self.versions).get("_vless-tools", {})
             if common.get("fingerprint") != self.fingerprint("vless") or not (BIN / "vless_mktemp.sh").exists():
                 self.script("vless.sh", env={"JIESHU_MENU_INSTALL": "1"})
                 versions = read(self.versions)
                 versions["_vless-tools"] = {"fingerprint": self.fingerprint("vless")}
                 save(self.versions, versions)
-            if not MAIN.is_file():
-                run("bash", "/root/onekey_reality_ipv4.sh", "--setup-domain", options["domain"])
+            if setup_main and not MAIN.is_file():
+                run("bash", "/root/onekey_reality_ipv4.sh", "--setup-domain", options["domain"],
+                    "--xray-version", version)
             if not unit_active("xray.service"):
                 raise Failure("VLESS 主服务未运行，请检查 xray.service 后续办。")
             print("主节点链接见 /root/vless_reality_vision_url.txt，可通过菜单查看。")
@@ -390,11 +396,21 @@ class Deployment:
             steps = self.plan(requested)
             if not steps:
                 raise Failure("没有选择组件。")
-            if "vless" in steps and not installed("vless"):
+            options = dict(options or {})
+            if "vless" in steps and not installed("vless") and not update:
                 if not domain:
                     domain = fields(Path("/etc/default/vless-reality")).get("PUBLIC_DOMAIN", "").strip("'\"")
                 domain = host(domain or input("VLESS 公网域名（请先手工设置 A 记录）: ").strip(), domain=True)
-            options = options or {}
+                requested_version = options.get("xray_version")
+                if requested_version is None:
+                    requested_version = input("Xray 核心版本（留空安装官方最新版）: ").strip()
+                version = self.script("vless.sh", "--resolve-xray-version", capture=True,
+                                      env={"XRAY_VERSION": requested_version.strip() or "latest"})
+                if not XRAY_RELEASE.fullmatch(version):
+                    raise Failure("Xray 版本解析未返回具体发布版本。")
+                options["xray_version"] = version
+            else:
+                options.pop("xray_version", None)
             if options.get("endpoint"):
                 host(options["endpoint"])
             if options.get("nat_endpoint"):
@@ -693,6 +709,7 @@ def main():
     setup = sub.add_parser("setup")
     setup.add_argument("components", nargs="+", choices=list(COMPONENTS))
     setup.add_argument("--domain", default="")
+    setup.add_argument("--xray-version", help="首次安装 VLESS 所用版本，默认官方 latest")
     setup.add_argument("--wan", default="")
     setup.add_argument("--wg-port", type=port)
     setup.add_argument("--endpoint")
@@ -737,7 +754,9 @@ def main():
         app.script("jieshu.sh", "update-plan")
     elif args.action == "setup":
         options = {name: getattr(args, name) for name in
-                   ("wan", "wg_port", "endpoint", "active", "nat_endpoint", "nat_listen", "listen")}
+                   ("wan", "wg_port", "endpoint", "active", "nat_endpoint", "nat_listen", "listen", "xray_version")}
+        if args.xray_version is None and (args.domain or not sys.stdin.isatty()):
+            options["xray_version"] = ""
         app.start(args.components, args.domain, options)
     elif args.action == "enroll":
         app.enroll(args)

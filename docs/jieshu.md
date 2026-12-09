@@ -12,7 +12,7 @@
 
 ## VLESS 和 WireGuard
 
-首次初始化主 VLESS 前，把公网域名的 A 记录指向 VPS，使用仅 DNS。端口默认为 TCP 443，伪装目标沿用项目默认值。如果域名暂未指向本机，修复 DNS 后执行：
+首次初始化主 VLESS 前，把公网域名的 A 记录指向 VPS，使用仅 DNS。输入域名后可指定 Xray 发布版本，留空时解析官方 latest。命令行可用 `jieshu setup vless --domain VPS公网域名 --xray-version v26.3.27`。安装计划固定解析后的具体版本，续办和 WG 回填沿用该版本。常规安全更新沿用已有 Xray 核心。端口默认为 TCP 443，伪装目标沿用项目默认值。如果域名暂未指向本机，修复 DNS 后执行：
 
 ~~~bash
 jieshu resume
