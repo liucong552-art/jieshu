@@ -638,9 +638,13 @@ def overview(api, app, views):
                     result = api.run(*args, check=False)
                     if result.returncode:
                         print(f"{name} 原版审计发现异常或检查未完成（退出码 {result.returncode}）。")
-            input("按回车返回全部节点。")
+            input("按回车返回节点总览。")
         else:
-            node = find_port(api, value)
+            try:
+                node = find_port(api, value)
+            except api.Failure as error:
+                print(f"未完成：{error}")
+                continue
             if node:
                 manage_node(app, api, node)
                 _, nodes = views["snapshot"](api)
