@@ -607,6 +607,37 @@ def blacklist_view(api, port=None, *, directory=Path("/etc")):
     render_firewall(("端口", "协议", "来源地址", "类型", "状态", "开机恢复"), rows, port)
 
 
+def vless_ip_view(api, node):
+    port = node["port"]
+    result = api.run("bash", "-c", """
+source /usr/local/lib/vless-reality/iplimit-lib.sh || exit
+vr_il_lock
+state="$(vr_il_state "$1")"
+if [[ "$state" == active ]]; then
+    limit="$(vr_meta_get "$(vr_iplimit_meta_file "$1")" IP_LIMIT)"
+    ips="$(vr_il_active_ips "$1")"
+    printf 'active|%s|%s\n' "$limit" "$ips"
+else
+    printf '%s\n' "$state"
+fi
+""", "jieshu", port, capture=True, check=False, timeout=35)
+    if result.returncode:
+        raise api.Failure(f"端口 {port} 无法读取 IP 限制或占位状态。")
+
+    state, *data = result.stdout.strip().split("|")
+    if state == "none":
+        if node["main"] or integer(api.fields(VLESS / "temp" / f"{node['id']}.env").get("IP_LIMIT") or 0) == 0:
+            print(f"端口 {port} 未启用 IP 限制。")
+            return
+    if state != "active" or len(data) != 2 or not (limit := integer(data[0])):
+        raise api.Failure(f"端口 {port} 的 IP 限制配置或防护状态异常。")
+    ips = data[1].split()
+    summary = f"端口 {port} 已启用 IP 限制，占位 {len(ips)}/{limit}"
+    print(summary if ips else summary + "，当前无占位。")
+    for address in ips:
+        print(address)
+
+
 def tcp_connections(report, port):
     rows = [tuple(fields[-4:]) for line in report.splitlines()
             if len(fields := line.split()) >= 4]
@@ -771,6 +802,13 @@ def render(nodes):
         print(note)
 
 
+def reset_before_expiry(node):
+    reset, expires = node["reset"], node["expires"]
+    if reset and expires and reset >= expires:
+        return None
+    return reset
+
+
 def reset_view(api, sort, select_port):
     port = select_port() if sort == "selected" else None
     if sort == "selected" and not port:
@@ -778,11 +816,12 @@ def reset_view(api, sort, select_port):
     now = int(time.time())
     rows = []
     nodes = sorted(reset_records(api), key=lambda n: (
-        (n["reset"] or 10**15, int(n["port"])) if sort == "reset" else (int(n["port"]),)))
+        (reset_before_expiry(n) or 10**15, int(n["port"])) if sort == "reset" else (int(n["port"]),)))
     for n in nodes:
         if port and n["port"] != port:
             continue
         reset, interval = n["reset"], n["interval"]
+        scheduled = reset_before_expiry(n)
         # Legacy VLESS cycles start at quota creation. Renewal preserves existing cycles
         # and uses node creation when it enables a cycle for the first time.
         anchors = (n["created"], n.get("quota_created"))
@@ -791,10 +830,10 @@ def reset_view(api, sort, select_port):
                                          for anchor in anchors)))
         status = ("清理中" if n["deleting"] else "已到期" if n["expires"] and n["expires"] <= now
                   else "配置异常" if invalid or n["pending"] else "不限量" if n["quota"] is None
-                  else "未启用" if not reset else "到期前无下次重置" if n["expires"] and reset >= n["expires"]
+                  else "未启用" if not reset else "到期前无下次重置" if not scheduled
                   else "到点待执行" if reset <= now else "等待重置")
         rows.append((n["port"], n["label"], "30天" if interval == D30 else "—",
-                     timestamp(reset), countdown(reset-now) if reset else "—", status))
+                     timestamp(scheduled), countdown(scheduled-now) if scheduled else "—", status))
     render_table(("端口", "类型", "重置周期", "下次重置（北京时间）", "距下次重置", "重置状态"), rows, right=(0,))
     if not rows:
         print(f"未找到端口 {port}。" if port else "当前没有节点。")
