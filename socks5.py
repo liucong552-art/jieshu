@@ -1502,7 +1502,7 @@ def operate(args):
                 except Exception as e:errors.append(f'{n["id"]}: {e}')
             if errors:raise Fail('部分删除失败：'+'; '.join(errors))
         return
-    if action in ('list','audit','show','link','quota','pq-show'):
+    if action in ('list','audit','show','link','quota','pq-show','ip-show'):
         with locked():
             if action in ('list','audit'):
                 list_accounts(getattr(args,'id',None),audit=action=='audit');return
@@ -1511,6 +1511,16 @@ def operate(args):
                 print(json.dumps(nstate(n,expose=args.credentials),indent=2,ensure_ascii=False));return
             if action=='link':
                 print(connection_link(n));return
+            if action == 'ip-show':
+                if n['phase'] == 'deleting':
+                    raise Fail('节点正在等待永久清理')
+                if not n['ip_limit']:
+                    print('未启用 IP 限制');return
+                rows = nft_table(TABLE_IP)
+                count = occupied_ip_slots(n, rows)
+                print(f'端口 {n["port"]} 来源 IP 占用：{count if count is not None else "未知"}/{n["ip_limit"]}，占位超时 {n["sticky"]} 秒')
+                print('说明：这是最近活动 IP 的有效占位数，不等于实时 TCP 连接数。')
+                print(cmd(['nft','list','set','inet',TABLE_IP,ip_name(n['port'])]));return
             return show_quota(n)
     if action=='ddns-check':return ddns_check()
     if action=='ddns-set':return ddns_set(args)
@@ -1533,14 +1543,6 @@ def operate(args):
             print(f'IP 数量设为 {limit}，槽位时间 {seconds}s；原活跃槽位已重置');return
         if action=='ip-del':
             do_mutate(n,{'ip_limit':0},rebuild_ip=True);print('已取消来源 IP 数量限制');return
-        if action=='ip-show':
-            if not n['ip_limit']:
-                print('未启用 IP 限制');return
-            try:count=occupied_ip_slots(n,nft_table(TABLE_IP))
-            except Fail:count=None
-            print(f'端口 {n["port"]} 来源 IP 占用：{count if count is not None else "未知"}/{n["ip_limit"]}，占位超时 {n["sticky"]} 秒')
-            print('说明：这是最近活动 IP 的有效占位数，不等于实时 TCP 连接数。')
-            print(cmd(['nft','list','set','inet',TABLE_IP,ip_name(n['port'])]));return
         if action=='renew':
             if not args.confirm:
                 raise Fail("续期可能短暂重启目标节点；必须加 --confirm")

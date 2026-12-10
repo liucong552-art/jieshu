@@ -3570,7 +3570,8 @@ vr_pq_add_managed_port() {
   vr_pq_lock
   vr_pq_ensure_base || return 1
 
-  local created_epoch interval_seconds=0 next_reset_epoch=0 existing_interval existing_next schedule q meta
+  local created_epoch interval_seconds=0 next_reset_epoch=0 existing_interval existing_next existing_created
+  local cycle_created="" schedule q meta
   created_epoch="$(date +%s)"
   if [[ "$owner_kind" == temp && -n "$owner_tag" ]]; then
     meta="$(vr_temp_meta_file "$owner_tag")"
@@ -3585,14 +3586,21 @@ vr_pq_add_managed_port() {
       [[ "$(vr_meta_get "$q" OWNER_TAG)" == "$owner_tag" && "$(vr_meta_get "$q" REBUILD_PENDING)" != 1 ]] || return 1
       existing_interval="$(vr_meta_get "$q" RESET_INTERVAL_SECONDS)"
       existing_next="$(vr_meta_get "$q" NEXT_RESET_EPOCH)"
+      existing_created="$(vr_meta_get "$q" CREATED_EPOCH || true)"
     fi
     schedule="$(vr_pq_cycle "$created_epoch" "$expire_epoch" "${existing_interval:-0}" "${existing_next:-0}")" || return 1
     read -r interval_seconds next_reset_epoch <<<"$schedule"
+    # A retained historical deadline can be aligned to quota creation instead of node creation.
+    if [[ "$interval_seconds" == 2592000 && "$interval_seconds" == "${existing_interval:-0}" \
+          && "$next_reset_epoch" == "${existing_next:-0}" && "${existing_created:-}" =~ ^[1-9][0-9]{0,11}$ ]] \
+      && (( next_reset_epoch > existing_created && (next_reset_epoch-existing_created) % interval_seconds == 0 )); then
+      cycle_created="$existing_created"
+    fi
   fi
 
   (
     trap '' INT TERM HUP
-    vr_pq_write_meta "$port" "$original_bytes" 0 "$original_bytes" "$owner_kind" "$owner_tag" "${duration_seconds:-0}" "${expire_epoch:-0}" "$next_reset_epoch" "$interval_seconds" "$created_epoch" 0 "$created_epoch" 1 \
+    vr_pq_write_meta "$port" "$original_bytes" 0 "$original_bytes" "$owner_kind" "$owner_tag" "${duration_seconds:-0}" "${expire_epoch:-0}" "$next_reset_epoch" "$interval_seconds" "${cycle_created:-$created_epoch}" 0 "$created_epoch" 1 \
       && vr_pq_rebuild_port "$port" "$original_bytes" \
       && vr_meta_upsert "$(vr_quota_meta_file "$port")" REBUILD_PENDING 0
   ) || return 1
