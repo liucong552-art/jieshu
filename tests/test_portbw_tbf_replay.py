@@ -1,5 +1,6 @@
 import io
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
+import os
 from pathlib import Path
 import runpy
 import unittest
@@ -113,6 +114,41 @@ class InterruptedDeletionTest(unittest.TestCase):
                 self.assertEqual(port in conf['ports'], fail_down)
                 self.assertEqual(port in info, fail_down)
                 self.assertEqual(save_state.call_count, int(not fail_down))
+
+
+class PolicyOwnerTest(unittest.TestCase):
+    def test_changes_preserve_owner_and_reject_an_independent_policy(self):
+        execute = portbw["execute"]
+        owner = "a"*32
+        port = "40001"
+        operations = (("set", port, "12", "12"), ("up", port, "12"), ("down", port, "12"),
+                      ("auto", "set", port, "--up", "12", "--down", "12", "--auto-up", "6", "--auto-down", "6",
+                       "--trigger", "95", "--after", "4s", "--hold", "6s"),
+                      ("auto", "off", port))
+        for operation in operations:
+            for previous in (None, owner, "-", "b"*32):
+                if operation[:2] == ("auto", "off") and previous is None:
+                    continue
+                with self.subTest(operation=operation, previous=previous):
+                    ports = {}
+                    if previous is not None:
+                        policy = portbw["policy_data"]({"up": 1000000, "down": 1000000})
+                        if previous != "-":
+                            policy["owner"] = previous
+                        ports[port] = policy
+                    config = {"ports": ports}
+                    change = Mock()
+                    args = portbw["parser"]().parse_args(operation)
+                    with patch.dict(os.environ, {"JIESHU_RULE_OWNER": owner}), patch.dict(execute.__globals__, {
+                        "locked": nullcontext, "settings": lambda: config, "change_port": change,
+                    }):
+                        if previous in (None, owner):
+                            self.assertEqual(execute(args), 0)
+                            self.assertEqual(change.call_args.args[2]["owner"], owner)
+                        else:
+                            with self.assertRaisesRegex(portbw["Error"], "独立限速或其他节点"):
+                                execute(args)
+                            change.assert_not_called()
 
 
 class RateTransitionTest(unittest.TestCase):

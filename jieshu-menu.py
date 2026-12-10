@@ -1,4 +1,5 @@
 """Chinese interactive frontend. All business mutations use the original component operations."""
+from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import runpy
 import subprocess
+import sys
 import time
 
 
@@ -215,7 +217,7 @@ def create_selected_node(app, api, path, templates, selected):
         if change == "firewall":
             firewall(app, api, fixed, owned=False)
         elif change == "limiter":
-            limiter(app, api, fixed, owned=False)
+            limiter(app, api, fixed)
         elif change is None:
             return
         elif change == "retry":
@@ -255,11 +257,12 @@ def create_selected_node(app, api, path, templates, selected):
 POLICY = "/usr/local/lib/jieshu-portstate.py"
 
 
-def owned_command(api, port, *args, env=None, owner=None):
-    if args[0] == "portbw" and Path("/usr/local/sbin/portbw").resolve() == Path("/usr/local/lib/portbw/portbw.py"):
+def owned_command(api, port, *args, env=None, owner=None, policy=(POLICY,)):
+    owner = owner or api.run(*policy, "identity", port, capture=True)
+    if (args[0] == "portbw" and owner != "-"
+            and Path("/usr/local/sbin/portbw").resolve() == Path("/usr/local/lib/portbw/portbw.py")):
         raise api.Failure("旧版常驻 portbw 只支持独立端口策略，请使用其独立命令管理。")
-    owner = owner or api.run(POLICY, "identity", port, capture=True)
-    api.run(POLICY, "manage", port, owner, *args, env=env)
+    api.run(*policy, "manage", port, owner, *args, env=env)
 
 
 def firewall(app, api, selected_port=None, *, owned=True, owner=None):
@@ -347,12 +350,22 @@ def limit_history(api, port=None):
 
 
 def limit_history_query(api, port, scope):
-    args = ["journalctl", "--no-pager", "-u", "portbw-tbf.service", "-o", "short-iso"]
+    args = ["journalctl", "--no-pager", "-u", "portbw-tbf.service", "-o", "json", "--output-fields=MESSAGE"]
     if scope == "recent":
         args.append("--since=24 hours ago")
-    if port:
-        args.append(f"--grep=^{port} (up|down):")
-    api.run(*args, env={"TZ": "Asia/Shanghai"}, check=False)
+    log = api.run(*args, capture=True, env={"TZ": "Asia/Shanghai"})
+    event = re.compile(rf"^{port or '[0-9]{1,5}'} (?:up|down): ")
+    beijing = timezone(timedelta(hours=8))
+    found = False
+    for line in log.splitlines():
+        entry = json.loads(line)
+        message = entry.get("MESSAGE")
+        if isinstance(message, str) and event.match(message):
+            timestamp = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1_000_000, beijing)
+            print(f"{timestamp.isoformat(timespec='seconds')} {message}")
+            found = True
+    if not found:
+        print("暂无限速历史记录。")
 
 
 def live_limit(api, port, view):
@@ -404,7 +417,7 @@ def batch_limit_action(app, api, action):
     print(f"已更新 {applied} 个端口，未更新 {len(ports) - applied} 个。")
 
 
-def limiter(app, api, selected_port=None, *, owned=True, owner=None):
+def limiter(app, api, selected_port=None, *, owner=None):
     actions = [("查看现有限速", "report"), ("查看限速历史", "logs"),
                ("查看自动限速状态", "auto-status"), ("实时查看采样和保护倒计时", "live"),
                ("设置静态限速", "set"), ("修改上传限速", "up"), ("修改下载限速", "down"),
@@ -412,10 +425,10 @@ def limiter(app, api, selected_port=None, *, owned=True, owner=None):
     if not selected_port:
         actions.extend((("核查全部限速的内核规则", "audit"), ("批量限速", "batch")))
     submenu(api, "端口限速", actions,
-            lambda action: limit_action(app, api, action, selected_port, owned, owner))
+            lambda action: limit_action(app, api, action, selected_port, owner))
 
 
-def limit_action(app, api, action, selected_port, owned, owner):
+def limit_action(app, api, action, selected_port, owner):
     if action in ("report", "audit", "auto-status", "live"):
         view = runpy.run_path(str(app.source / "jieshu-views.py"))["limit_view"]
         if action == "audit":
@@ -437,6 +450,9 @@ def limit_action(app, api, action, selected_port, owned, owner):
         batch_limit(app, api)
         return
     p = selected_port or integer(api, "限制的本机端口", 1, 65535)
+    # Use the release's helper on portbw-only installations as well.
+    policy = (sys.executable, "-I", app.source / "jieshu-portstate.py")
+    owner = owner or api.run(*policy, "identity", p, "--allow-unmanaged", capture=True)
     if action in ("set", "auto", "up", "down"):
         if action == "set":
             args = ["portbw", "set", p, decimal(api, "上传 Mbps"), decimal(api, "下载 Mbps")]
@@ -447,16 +463,11 @@ def limit_action(app, api, action, selected_port, owned, owner):
             if options is None:
                 return
             args = ["portbw", "auto", "set", p, *auto_limit_args(options)]
-        if selected_port and owned:
-            owned_command(api, p, *args, owner=owner)
-        else:
-            api.run(*args)
     elif api.confirm(f"调整端口 {p} 的限速？"):
         args = ["portbw", "auto", "off", p] if action == "off" else ["portbw", "del", p]
-        if selected_port and owned:
-            owned_command(api, p, *args, owner=owner)
-        else:
-            api.run(*args)
+    else:
+        return
+    owned_command(api, p, *args, owner=owner, policy=policy)
 
 
 def find_port(api, value, rows=None):
@@ -599,7 +610,9 @@ def node_action(app, api, node):
     elif action == "firewall":
         firewall(app, api, p, owned=not node["main"], owner=owner)
     elif action == "limit":
-        limiter(app, api, p, owned=not node["main"], owner=owner)
+        if not owner:
+            owner = api.run(sys.executable, "-I", app.source / "jieshu-portstate.py", "identity", p, capture=True)
+        limiter(app, api, p, owner=owner)
     return True
 
 

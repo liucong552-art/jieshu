@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -170,6 +171,67 @@ class MenuTests(unittest.TestCase):
                     MENU["limiter"](app, api, port)
                 view.assert_called_once_with(*expected, **kwargs)
         api.run.assert_not_called()
+
+    def test_limit_mutations_recheck_expected_instance(self):
+        app = SimpleNamespace(source=Path("/release"))
+        policy = (sys.executable, "-I", app.source / "jieshu-portstate.py")
+        port = "43018"
+        owner = "a" * 32
+        mutations = {
+            "set": ("set", port, "12", "12"),
+            "up": ("up", port, "12"),
+            "down": ("down", port, "12"),
+            "auto": ("auto", "set", port, "--after", "60s"),
+            "off": ("auto", "off", port),
+            "del": ("del", port),
+        }
+        for selected, snapshot, current in ((None, None, owner), (port, owner, owner), (None, None, "-")):
+            for action, args in mutations.items():
+                with self.subTest(selected=selected, current=current, action=action):
+                    api = SimpleNamespace(run=Mock(return_value=current), confirm=Mock(return_value=True))
+                    with patch.dict(MENU["limit_action"].__globals__, {
+                        "integer": Mock(return_value=port), "decimal": Mock(return_value="12"),
+                        "auto_limit_options": Mock(return_value={"after": "60s"}),
+                    }):
+                        MENU["limit_action"](app, api, action, selected, snapshot)
+                    expected = [] if snapshot else [call(*policy, "identity", port, "--allow-unmanaged", capture=True)]
+                    expected.append(call(*policy, "manage", port, current, "portbw", *args, env=None))
+                    self.assertEqual(api.run.call_args_list, expected)
+
+    def test_limit_history_filters_events_in_all_four_queries(self):
+        messages = [
+            "Started portbw-tbf.service", "Stopping portbw-tbf.service", "Deactivated successfully",
+            "Stopped portbw-tbf.service", "43018 down: 自动降速 18 Mbps",
+            "43018 down: 恢复基础速度 40 Mbps", "43019 up: 内核队列无法应用",
+        ]
+        log = "\n".join(json.dumps({"MESSAGE": message, "__REALTIME_TIMESTAMP": "1767225600000000"})
+                        for message in messages)
+        for port in (None, "43018"):
+            for scope in ("recent", "all"):
+                with self.subTest(port=port, scope=scope):
+                    api = SimpleNamespace(run=Mock(return_value=log))
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        MENU["limit_history_query"](api, port, scope)
+                    expected = messages[4:6] if port else messages[4:]
+                    self.assertEqual(output.getvalue().splitlines(),
+                                     [f"2026-01-01T08:00:00+08:00 {message}" for message in expected])
+                    args = ["journalctl", "--no-pager", "-u", "portbw-tbf.service", "-o", "json",
+                            "--output-fields=MESSAGE"]
+                    if scope == "recent":
+                        args.append("--since=24 hours ago")
+                    api.run.assert_called_once_with(*args, capture=True, env={"TZ": "Asia/Shanghai"})
+
+    def test_limit_history_treats_no_events_and_query_failure_differently(self):
+        api = SimpleNamespace(run=Mock(return_value='{"MESSAGE":"Stopped portbw-tbf.service"}'))
+        output = io.StringIO()
+        with redirect_stdout(output):
+            MENU["limit_history_query"](api, None, "all")
+        self.assertEqual(output.getvalue().strip(), "暂无限速历史记录。")
+        api.run.side_effect = OSError("journalctl unavailable")
+        with self.assertRaisesRegex(OSError, "journalctl unavailable"), redirect_stdout(output):
+            MENU["limit_history_query"](api, None, "all")
+        self.assertEqual(output.getvalue().strip(), "暂无限速历史记录。")
 
     def test_live_limit_uses_table_and_interrupt_returns(self):
         api = SimpleNamespace(run=Mock())

@@ -18,6 +18,7 @@ SOCKS = Path("/var/lib/socks5-manager")
 WHITE = Path("/etc/jsh-whitelist")
 PAUSES = Path("/var/lib/jieshu/node-pauses")
 TBF = Path("/var/lib/portbw-tbf/policies.json")
+UNMANAGED = "-"
 OWNED_TABLES = {"vr_pq", "vr_iplimit", "s5m_quota", "s5m_ip",
                 "jsh_cidrban", "jsh_ipban"}
 PORT_TABLE = re.compile(r"(?:pause_vless_|s5wl_)([0-9]{1,5})$")
@@ -58,8 +59,14 @@ def env_record(path):
                 if "=" in line and not line.lstrip().startswith("#"))
 
 
-def identity_at(port):
+def identity_at(port, *, allow_unmanaged=False):
     targets = []
+    main = VLESS / "main/main.env"
+    if main.is_file():
+        n = env_record(main)
+        if n["PORT"] == str(port):
+            # The permanent node keeps its UUID on regular installs and restarts.
+            targets.append(vless_owner("main", "main", n["UUID"]))
     for path in (VLESS / "temp").glob("*.env"):
         n = env_record(path)
         if n.get("PORT") == str(port):
@@ -72,6 +79,8 @@ def identity_at(port):
             if n["phase"] != "active" or n["expires"] <= int(time.time()):
                 raise PortError("目标节点已到期、正在创建或删除")
             targets.append(n["instance"])
+    if not targets and allow_unmanaged:
+        return UNMANAGED
     if len(targets) != 1:
         raise PortError("不能唯一确认端口对应的节点实例")
     return targets[0]
@@ -310,6 +319,7 @@ def main():
     inspect.add_argument("port", type=int)
     who=cmds.add_parser("identity")
     who.add_argument("port", type=int)
+    who.add_argument("--allow-unmanaged", action="store_true")
     for action in ("pause", "restore-pause"):
         part = cmds.add_parser(action)
         part.add_argument("port", type=int)
@@ -334,9 +344,10 @@ def main():
         elif reasons and not (keep and os.environ.get("JIESHU_KEEP_PORT_RULES") == "1"):
             raise PortError(f"端口 {args.port} 有占用或独立规则：{'、'.join(sorted(reasons))}")
     elif args.action == "identity":
-        print(identity_at(args.port))
+        print(identity_at(args.port, allow_unmanaged=args.allow_unmanaged))
     else:
-        if not re.fullmatch(r"[0-9a-f]{32}", args.owner):
+        unmanaged = args.action == "manage" and args.owner == UNMANAGED
+        if not unmanaged and not re.fullmatch(r"[0-9a-f]{32}", args.owner):
             raise PortError("实例标识无效")
         if not 1 <= args.port <= 65535:
             raise PortError("端口范围无效")
@@ -344,7 +355,7 @@ def main():
             cleanup(args.port, args.owner)
         else:
             with locked():
-                if identity_at(args.port) != args.owner:
+                if identity_at(args.port, allow_unmanaged=unmanaged) != args.owner:
                     raise PortError("端口对应的节点实例已变更")
                 if args.action == "manage":
                     if not args.command:
@@ -353,7 +364,11 @@ def main():
                         lines = run("ss", "-Hltnp", f"sport = :{args.port}").stdout.splitlines()
                         if not lines or any('"3proxy"' not in line or '"sshd"' in line for line in lines):
                             raise PortError("无法确认此端口仅由 SOCKS5 监听，跳过")
-                    env = dict(os.environ, JIESHU_RULE_OWNER=args.owner)
+                    env = dict(os.environ)
+                    if unmanaged:
+                        env.pop("JIESHU_RULE_OWNER", None)
+                    else:
+                        env["JIESHU_RULE_OWNER"] = args.owner
                     result = subprocess.run(args.command, env=env, timeout=35)
                     return result.returncode
                 pause(args.port, args.owner, restore=args.action == "restore-pause")
