@@ -1162,7 +1162,7 @@ need_basic_tools
 install_defaults
 
 PORT_TOOL=/usr/local/lib/jieshu-portstate.py
-PORT_TOOL_HASH="bf7ab2fe681ecbc1cb3383d21b4f049dd4cc1f4f9981b59b21ee1b4cc05e7cc5"
+PORT_TOOL_HASH="7ccfa0761366c3cc018f341be12c7eac7dc559efe9f54252a3b85d8f1f3d538f"
 if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$PORT_TOOL" | sha256sum -c --status; then
   source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   install -d -m 0755 /usr/local/lib
