@@ -13,6 +13,11 @@ from unittest.mock import Mock, call, patch
 
 
 MENU = runpy.run_path(str(Path(__file__).resolve().parents[1] / "jieshu-menu.py"))
+INSTANCE = "a" * 32
+
+
+def managed_node(port, kind="vless", **fields):
+    return {"port": str(port), "kind": kind, "main": False, "landing": "local", "instance": INSTANCE, **fields}
 
 
 class MenuTests(unittest.TestCase):
@@ -96,31 +101,89 @@ class MenuTests(unittest.TestCase):
 
     def test_batch_respects_protected_ssh_port(self):
         api = SimpleNamespace(Failure=ValueError, confirm=Mock())
-        rows = [("WG-NAT · bench · 59350", {"port": "59350", "instance": "a"*32})]
         owned = Mock()
-        with patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 42000 192.0.2.2 59350"}), \
-                patch.dict(MENU["batch_limit"].__globals__, {
-                    "node_rows": lambda *_: rows, "owned_command": owned,
-                }):
-            with self.assertRaisesRegex(ValueError, "受保护端口"):
-                MENU["batch_limit_action"](None, api, "wg")
+        cases = [("22", []), ("443", []), ("59350", []),
+                 ("40001", [("SOCKS5", managed_node(40001, "socks5"))])]
+        for port, extra in cases:
+            rows = [("WG-NAT", managed_node(port, landing="nat")), *extra]
+            with self.subTest(port=port), patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 42000 192.0.2.2 59350"}), \
+                    patch.dict(MENU["batch_limit"].__globals__, {
+                        "node_rows": lambda *_: rows, "owned_command": owned,
+                    }):
+                with self.assertRaisesRegex(ValueError, "受保护端口"):
+                    MENU["batch_limit_action"](None, api, "wg")
         api.confirm.assert_not_called()
         owned.assert_not_called()
 
-    def test_batch_only_applies_to_wg_with_captured_identity(self):
+    def test_batch_actions_use_stored_types_local_ports_and_defaults(self):
         api = SimpleNamespace(Failure=ValueError, confirm=Mock(return_value=True))
         owned = Mock()
-        options = Mock(return_value={"after": "60s", "up": "40"})
-        rows = [("WG-NAT · bench · 40000", {"port": "40000", "instance": "a"*32}),
-                ("VLESS · direct · 40001", {"port": "40001", "instance": "b"*32})]
-        with patch.dict(MENU["batch_limit"].__globals__, {
-            "choose": Mock(side_effect=["wg", None]), "node_rows": lambda *_: rows,
-            "owned_command": owned, "auto_limit_options": options,
-        }):
+        app = SimpleNamespace(script=Mock())
+        rows = [("显示标签与类型不同", managed_node(52000, landing="nat")),
+                ("WG-NAT · 显示标签", managed_node(52001)),
+                ("SOCKS5", managed_node(52002, "socks5", public="62002")),
+                ("Main", managed_node(443, main=True)),
+                ("未知类型", managed_node(52003, landing="unknown"))]
+        printed = io.StringIO()
+        with patch.dict(MENU["batch_limit"].__globals__, {"node_rows": lambda *_: rows, "owned_command": owned}), \
+                patch("builtins.input", side_effect=["1", "1", "2", "1", "3", "1", "4", "5"]), redirect_stdout(printed):
+            MENU["batch_limit"](app, api)
+        listing = printed.getvalue().split("—— 自动限速参数 ——", 1)[0]
+        self.assertIn("  1. 为全部 WG-NAT 临时节点设置自动限速\n"
+                      "  2. 为全部普通 VLESS 临时节点设置自动限速\n"
+                      "  3. 为全部 SOCKS5 节点设置自动限速\n"
+                      "  4. 解除本机全部 portbw 限速\n  5. 返回", listing)
+        self.assertEqual([int(action.args[0].rsplit("？", 1)[1]) for action in api.confirm.call_args_list[:3]],
+                         [52000, 52001, 52002])
+        expected = ("--up", "40", "--down", "40", "--trigger", "100", "--after", "60s",
+                    "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s")
+        self.assertEqual(owned.call_args_list, [
+            call(api, port, "portbw", "auto", "set", port, *expected, owner=INSTANCE)
+            for port in ("52000", "52001", "52002")
+        ])
+        app.script.assert_called_once_with("portbw-install.sh", "clear")
+
+    def test_batch_empty_cancel_and_unproven_nodes_do_not_write(self):
+        api = SimpleNamespace(Failure=ValueError, confirm=Mock(side_effect=[False, True]))
+        owned = Mock(side_effect=[api.Failure("端口已有独立限速"), None])
+        rows = [("无身份", managed_node(52010, "socks5", instance=None)),
+                ("无效身份", managed_node(52011, "socks5", instance="-")),
+                ("冲突", managed_node(52012, "socks5")),
+                ("可应用", managed_node(52013, "socks5"))]
+        printed = io.StringIO()
+        answers = ["2", "3", "1", "3", "2", "8", "9", "75", "4s", "2", "3", "15s", "4s", "0"]
+        with patch.dict(MENU["batch_limit"].__globals__, {"node_rows": lambda *_: rows, "owned_command": owned}), \
+                patch("builtins.input", side_effect=answers), redirect_stdout(printed):
             MENU["batch_limit"](None, api)
-        options.assert_called_once_with(api, after="60s")
-        owned.assert_called_once_with(api, "40000", "portbw", "auto", "set", "40000",
-                                       "--after", "60s", "--up", "40", owner="a"*32)
+        self.assertIn("没有可选的普通 VLESS 临时节点。", printed.getvalue())
+        for port in (52010, 52011):
+            self.assertIn(f"端口 {port} 未更新：无法确认所选节点实例。", printed.getvalue())
+        self.assertIn("端口 52012 未更新：端口已有独立限速", printed.getvalue())
+        self.assertIn("已更新 1 个端口，未更新 3 个。", printed.getvalue())
+        expected = ("--up", "8", "--down", "9", "--trigger", "75", "--after", "4s",
+                    "--auto-up", "2", "--auto-down", "3", "--hold", "15s", "--cooldown", "4s")
+        self.assertEqual(owned.call_args_list, [
+            call(api, port, "portbw", "auto", "set", port, *expected, owner=INSTANCE)
+            for port in ("52012", "52013")
+        ])
+
+    def test_vless_batch_type_uses_native_metadata_with_legacy_ordinary_records(self):
+        main = Path("main.env")
+        ordinary, nat, ambiguous = (Path(f"{name}.env") for name in ("ordinary", "nat", "ambiguous"))
+        records = {
+            main: {"PORT": "443"},
+            ordinary: {"PORT": "52021", "TAG": "ordinary", "CREATE_EPOCH": "100", "UUID": "old"},
+            nat: {"PORT": "52022", "TAG": "nat", "CREATE_EPOCH": "100", "UUID": "nat",
+                  "LANDING": "nat", "WG_IF": "wg-nat"},
+            ambiguous: {"PORT": "52023", "TAG": "ambiguous", "CREATE_EPOCH": "100", "UUID": "bad",
+                        "WG_IF": "wg-nat"},
+        }
+        api = SimpleNamespace(MAIN=main, installed=lambda name: name == "vless", fields=records.__getitem__, port=int)
+        temp_dir = SimpleNamespace(glob=lambda pattern: [ordinary, nat, ambiguous])
+        with patch.dict(MENU["node_rows"].__globals__, {"Path": lambda _: temp_dir}):
+            rows = MENU["node_rows"](api)
+        self.assertEqual({node["id"]: node["landing"] for _, node in rows if not node["main"]},
+                         {"ordinary": "local", "nat": "nat", "ambiguous": None})
 
     def test_selected_node_rule_removals_are_scoped(self):
         api = SimpleNamespace(confirm=Mock(return_value=True), run=Mock())
