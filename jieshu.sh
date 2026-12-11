@@ -63,4 +63,8 @@ PY
     rm -rf -- "$stage"
     trap - EXIT
 fi
+if [[ ${1:-} == update ]]; then
+    shift
+    set -- update-plan "$@"
+fi
 exec python3 -I "$release/jieshu.py" "$@"
