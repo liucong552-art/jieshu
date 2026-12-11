@@ -132,9 +132,10 @@ class MenuTests(unittest.TestCase):
         self.assertIn("  1. 为全部 WG-NAT 临时节点设置自动限速\n"
                       "  2. 为全部普通 VLESS 临时节点设置自动限速\n"
                       "  3. 为全部 SOCKS5 节点设置自动限速\n"
-                      "  4. 解除本机全部 portbw 限速\n  5. 返回", listing)
+                      "  4. 解除本机全部端口限速\n  5. 返回", listing)
         self.assertEqual([int(action.args[0].rsplit("？", 1)[1]) for action in api.confirm.call_args_list[:3]],
                          [52000, 52001, 52002])
+        self.assertEqual(api.confirm.call_args, call("确定解除本机全部端口限速（包括节点专属限速和独立限速）？"))
         expected = ("--up", "40", "--down", "40", "--trigger", "100", "--after", "60s",
                     "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s")
         self.assertEqual(owned.call_args_list, [

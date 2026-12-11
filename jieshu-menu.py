@@ -391,7 +391,7 @@ def batch_limit(app, api):
         print("\n—— 批量端口限速 ——")
         for number, name in enumerate(BATCH_LIMIT_TYPES.values(), 1):
             print(f"  {number}. 为全部{name}设置自动限速")
-        print("  4. 解除本机全部 portbw 限速\n  5. 返回")
+        print("  4. 解除本机全部端口限速\n  5. 返回")
         action = choose_number([*BATCH_LIMIT_TYPES, "clear", None])
         if action is None:
             return
@@ -403,7 +403,7 @@ def batch_limit(app, api):
 
 def batch_limit_action(app, api, action):
     if action == "clear":
-        if api.confirm("解除本机所有 portbw 限速（包括独立策略）？"):
+        if api.confirm("确定解除本机全部端口限速（包括节点专属限速和独立限速）？"):
             app.script("portbw-install.sh", "clear")
         return
     landing = {"wg": "nat", "vless": "local"}.get(action)
