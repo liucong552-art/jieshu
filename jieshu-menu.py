@@ -1,4 +1,5 @@
 """Chinese interactive frontend. All business mutations use the original component operations."""
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
@@ -136,9 +137,11 @@ def node_rows(api, which=None):
             tag = path.stem
             if re.fullmatch(r"[A-Za-z0-9_.-]+", tag) and meta.get("PORT"):
                 identity = hashlib.sha256("\0".join((tag, meta.get("CREATE_EPOCH", ""), meta.get("UUID", ""))).encode()).hexdigest()[:32]
-                flavor = "WG-NAT" if meta.get("LANDING") == "nat" else "VLESS"
+                # The ordinary VLESS creator does not write a LANDING field.
+                landing = meta.get("LANDING") or ("local" if not meta.get("WG_IF") else None)
+                flavor = "WG-NAT" if landing == "nat" else "VLESS"
                 item = {"kind": "vless", "port": str(api.port(meta["PORT"])), "id": tag, "main": False,
-                        "instance": identity, "label": flavor}
+                        "instance": identity, "label": flavor, "landing": landing}
                 rows.append((f"{flavor} · {meta.get('ID', tag)} · {item['port']}", item))
     if which in (None, "socks5") and api.installed("socks5"):
         for path in sorted(Path("/var/lib/socks5-manager/nodes").glob("*.json")):
@@ -380,10 +383,22 @@ def live_limit(api, port, view):
         print()
 
 
+BATCH_LIMIT_TYPES = {"wg": " WG-NAT 临时节点", "vless": "普通 VLESS 临时节点", "socks5": " SOCKS5 节点"}
+
+
 def batch_limit(app, api):
-    submenu(api, "批量端口限速", [("为 WG-NAT 临时节点设置自动限速", "wg"),
-                                  ("解除本机全部 portbw 限速", "clear")],
-            lambda action: batch_limit_action(app, api, action))
+    while True:
+        print("\n—— 批量端口限速 ——")
+        for number, name in enumerate(BATCH_LIMIT_TYPES.values(), 1):
+            print(f"  {number}. 为全部{name}设置自动限速")
+        print("  4. 解除本机全部 portbw 限速\n  5. 返回")
+        action = choose_number([*BATCH_LIMIT_TYPES, "clear", None])
+        if action is None:
+            return
+        try:
+            batch_limit_action(app, api, action)
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"未完成：{error}")
 
 
 def batch_limit_action(app, api, action):
@@ -391,26 +406,35 @@ def batch_limit_action(app, api, action):
         if api.confirm("解除本机所有 portbw 限速（包括独立策略）？"):
             app.script("portbw-install.sh", "clear")
         return
-    targets = [n for label, n in node_rows(api, "vless") if label.startswith("WG-NAT · ")]
+    landing = {"wg": "nat", "vless": "local"}.get(action)
+    nodes = [node for _, node in node_rows(api)]
+    targets = [node for node in nodes if not node["main"] and (
+        node["kind"] == "socks5" if action == "socks5" else
+        node["kind"] == "vless" and node["landing"] == landing
+    )]
     protected = {22, 443}
     connection = os.environ.get("SSH_CONNECTION", "").split()
     if len(connection) == 4 and connection[-1].isdigit():
         protected.add(int(connection[-1]))
     ports = [int(n["port"]) for n in targets]
-    if protected.intersection(ports) or len(set(ports)) != len(ports):
+    port_counts = Counter(int(node["port"]) for node in nodes)
+    if protected.intersection(ports) or any(port_counts[port] > 1 for port in ports):
         raise api.Failure("此批次含受保护端口或重复端口，未应用。")
     if not targets:
-        print("没有可选的 WG-NAT 临时节点。")
+        print(f"没有可选的{BATCH_LIMIT_TYPES[action]}。")
         return
     options = auto_limit_options(api, after="60s")
     if options is None or not api.confirm("为以下端口设置自动限速并重设其限速状态？"
                                           + "、".join(map(str, sorted(ports)))):
         return
+    args = auto_limit_args(options)
     applied = 0
     for n in targets:
         try:
-            owned_command(api, n["port"], "portbw", "auto", "set", n["port"], *auto_limit_args(options),
-                          owner=n["instance"])
+            owner = n.get("instance")
+            if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{32}", owner):
+                raise api.Failure("无法确认所选节点实例。")
+            owned_command(api, n["port"], "portbw", "auto", "set", n["port"], *args, owner=owner)
             applied += 1
         except (api.Failure, OSError, subprocess.SubprocessError) as error:
             print(f"端口 {n['port']} 未更新：{error}")

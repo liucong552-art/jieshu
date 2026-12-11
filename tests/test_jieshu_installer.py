@@ -1,6 +1,8 @@
 import importlib.util
 import json
 from pathlib import Path
+import shlex
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -50,6 +52,20 @@ class InstallerTests(unittest.TestCase):
             self.assertNotIn("\n", line)
             self.assertIn(f"/{REF}/jieshu.sh", line)
             self.assertIn(f"--ref {REF} {args[0]} ", line)
+
+    def test_bootstrap_update_uses_the_selected_ref_without_resolving_main_again(self):
+        releases = Path(self.directory.name) / "releases"
+        selected = releases / REF
+        selected.mkdir(parents=True)
+        (selected / "jieshu.py").write_text("import json, sys\nprint(json.dumps(sys.argv))\n", encoding="utf-8")
+        source = (ROOT / "jieshu.sh").read_text(encoding="utf-8")
+        # Exercise the bootstrap with an isolated cache and without its root requirement.
+        source = source.replace('root=/usr/local/lib/jieshu', f'root={shlex.quote(str(releases.parent))}')
+        source = "\n".join(line for line in source.splitlines() if not line.startswith("[[ $EUID =="))
+        for action, delegated in (("update", "update-plan"), ("status", "status")):
+            with self.subTest(action=action):
+                result = subprocess.check_output(["bash", "-c", source, "jieshu.sh", "--ref", REF, action], text=True)
+                self.assertEqual(json.loads(result), [str(selected / "jieshu.py"), delegated])
 
     def test_latest_is_resolved_after_domain_and_retained_through_resume_and_finish(self):
         values = []
